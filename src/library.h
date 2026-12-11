@@ -46,6 +46,13 @@ struct Collection {
   std::string name;
 };
 
+// A set: models that go together (a set of bolts). A model can be in several
+// sets; a set can be put into collections, where it shows as one item.
+struct ModelSet {
+  int64_t id = 0;
+  std::string name;
+};
+
 struct FileEntry {
   std::string path;
   int64_t size = 0, mtime = 0;
@@ -88,6 +95,11 @@ class Library {
 
   void setHidden(const std::vector<int64_t>& ids, bool hidden);
   void setMissing(int64_t id, bool missing);
+  // A missing asset found again at `file`. When that file is in the library
+  // already (a scan picked it up at its new place), the two become one: the
+  // old entry's collections go to it and the old entry goes. Else the entry
+  // follows the file. Returns the asset that stands for the file now.
+  int64_t relink(int64_t id, const FileEntry& file);
   // Rows gone for good (their files deleted, or missing ones cleaned up).
   void forget(const std::vector<int64_t>& ids);
 
@@ -98,8 +110,34 @@ class Library {
   void addToCollection(int64_t collectionId, const std::vector<int64_t>& assetIds);
   void removeFromCollection(int64_t collectionId, const std::vector<int64_t>& assetIds);
   bool inCollection(int64_t collectionId, int64_t assetId) const;
-  int collectionSize(int64_t collectionId) const;
+  int collectionSize(int64_t collectionId) const;  // its models and its sets
   std::vector<int64_t> collectionsOf(int64_t assetId) const;
+
+  // Excluded folders: kept out of the library (and of the scans); their
+  // files stay on disk. Excluding one forgets its models; including it
+  // again lets the next scan find them.
+  const std::vector<std::string>& excludedFolders() const { return excluded_; }
+  bool isExcluded(const std::string& path) const;  // inside an excluded folder
+  int excludeFolder(const std::string& path);      // how many models left the library
+  void includeFolder(const std::string& path);
+
+  // Sets, by name.
+  const std::vector<ModelSet>& sets() const { return sets_; }
+  const ModelSet* findSet(int64_t id) const;
+  int64_t createSet(const std::string& name);
+  void renameSet(int64_t id, const std::string& name);
+  void deleteSet(int64_t id);  // the set only: its models stay in the library
+  void addToSet(int64_t setId, const std::vector<int64_t>& assetIds);
+  void removeFromSet(int64_t setId, const std::vector<int64_t>& assetIds);
+  bool inSet(int64_t setId, int64_t assetId) const;
+  std::vector<int64_t> setMembers(int64_t setId) const;  // shown ones (not removed), by id
+  int setSize(int64_t setId) const;
+  std::vector<int64_t> setsOf(int64_t assetId) const;
+  // Sets inside collections.
+  void addSetToCollection(int64_t collectionId, int64_t setId);
+  void removeSetFromCollection(int64_t collectionId, int64_t setId);
+  bool setInCollection(int64_t collectionId, int64_t setId) const;
+  std::vector<int64_t> setsInCollection(int64_t collectionId) const;  // by name
 
   std::string setting(const std::string& key, const std::string& fallback = "") const;
   void setSetting(const std::string& key, const std::string& value);
@@ -113,6 +151,7 @@ class Library {
   int64_t insertAsset(const FileEntry& f, int64_t folderId);
   void writeAsset(const Asset& a);
   void touch() { ++revision_; }
+  void sortSets();
 
   sqlite3* db_ = nullptr;
   std::vector<Asset> assets_;
@@ -121,6 +160,10 @@ class Library {
   std::vector<WatchedFolder> folders_;
   std::vector<Collection> collections_;
   std::unordered_map<int64_t, std::unordered_set<int64_t>> members_;  // collection -> assets
+  std::vector<ModelSet> sets_;
+  std::vector<std::string> excluded_;
+  std::unordered_map<int64_t, std::unordered_set<int64_t>> setMembers_;      // set -> assets
+  std::unordered_map<int64_t, std::unordered_set<int64_t>> collectionSets_;  // collection -> sets
   std::unordered_map<std::string, std::string> settings_;
   uint64_t revision_ = 1;
 };

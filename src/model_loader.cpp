@@ -8,7 +8,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <unordered_map>
+
+#include <windows.h>
 
 #include <glm/gtc/type_ptr.hpp>
 
@@ -497,9 +500,44 @@ bool checkModel(Model& out, std::string& error) {
 
 const char* const kCancelled = "Cancelled.";
 
+namespace {
+// Loading takes several times the file's size in memory (measured: 4.5-8x
+// for STL, with the render mesh built after). A file that wouldn't fit in the
+// free RAM isn't started: past that Windows swaps, and the whole machine
+// freezes until the process is killed.
+bool fitsInMemory(uint64_t fileBytes) {
+  constexpr uint64_t kFactor = 8;
+  MEMORYSTATUSEX ms = {};
+  ms.dwLength = sizeof ms;
+  if (!GlobalMemoryStatusEx(&ms)) return true;
+  return fileBytes * kFactor <= ms.ullAvailPhys / 10 * 8;  // up to 80% of what's free
+}
+}  // namespace
+
+static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel);
+
 bool loadModel(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel) {
+  try {
+    return loadModelUnchecked(utf8Path, out, error, cancel);
+  } catch (const std::bad_alloc&) {
+    out = Model();
+    error = "Not enough memory to open this file.";
+    return false;
+  }
+}
+
+static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel) {
   out = Model();
   const std::filesystem::path path = std::filesystem::u8path(utf8Path);
+  {
+    std::error_code ec;
+    const uint64_t bytes = std::filesystem::file_size(path, ec);
+    if (!ec && !fitsInMemory(bytes)) {
+      error = "The file is too big for the free memory (needs about " + std::to_string(bytes * 8 >> 20) +
+              " MB). Close other programs and try again.";
+      return false;
+    }
+  }
   if (lowerExt(path) == ".fbx") {
     if (!std::filesystem::exists(path)) {
       error = "Couldn't read the file.";
@@ -589,6 +627,78 @@ RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg) {
   }
   if (rm.parts.empty()) rm.min = rm.max = glm::vec3(0.0f);
   return rm;
+}
+
+RenderMesh layoutOnTable(std::vector<RenderMesh>& meshes, const std::vector<std::string>& names) {
+  RenderMesh out;
+  out.min = out.max = glm::vec3(0.0f);
+  const size_t n = meshes.size();
+  if (n == 0) return out;
+  // Footprints on the floor (x by z) and the gap: a quarter of a typical model.
+  std::vector<float> fx(n), fz(n), spans;
+  float area = 0.0f, widest = 0.0f;
+  for (size_t i = 0; i < n; ++i) {
+    const glm::vec3 s = meshes[i].empty() ? glm::vec3(0.0f) : meshes[i].max - meshes[i].min;
+    fx[i] = std::max(s.x, 0.0f);
+    fz[i] = std::max(s.z, 0.0f);
+    spans.push_back(std::max(fx[i], fz[i]));
+    widest = std::max(widest, fx[i]);
+  }
+  std::vector<float> sorted = spans;
+  std::nth_element(sorted.begin(), sorted.begin() + n / 2, sorted.end());
+  const float typical = std::max(sorted[n / 2], 1e-6f);
+  const float gap = typical * 0.25f;
+  for (size_t i = 0; i < n; ++i) area += (fx[i] + gap) * (fz[i] + gap);
+  const float rowWidth = std::max(widest, std::sqrt(area) * 1.3f);
+  // Places: left to right, a new row (forward) when this one is full.
+  std::vector<glm::vec3> offset(n);
+  float x = 0.0f, z = 0.0f, rowDepth = 0.0f, totalW = 0.0f;
+  for (size_t i = 0; i < n; ++i) {
+    if (x > 0.0f && x + fx[i] > rowWidth) {
+      z += rowDepth + gap;
+      x = 0.0f;
+      rowDepth = 0.0f;
+    }
+    const glm::vec3 mn = meshes[i].empty() ? glm::vec3(0.0f) : meshes[i].min;
+    offset[i] = glm::vec3(x - mn.x, -mn.y, z - mn.z);
+    totalW = std::max(totalW, x + fx[i]);
+    x += fx[i] + gap;
+    rowDepth = std::max(rowDepth, fz[i]);
+  }
+  const float totalD = z + rowDepth;
+  const glm::vec3 center(totalW * 0.5f, 0.0f, totalD * 0.5f);
+  // One mesh of them all; each model one part.
+  size_t vtx = 0, idx = 0;
+  for (const RenderMesh& m : meshes) vtx += m.vertices.size(), idx += m.indices.size();
+  out.vertices.reserve(vtx);
+  out.indices.reserve(idx);
+  out.min = glm::vec3(FLT_MAX);
+  out.max = glm::vec3(-FLT_MAX);
+  for (size_t i = 0; i < n; ++i) {
+    RenderMesh& m = meshes[i];
+    if (m.empty()) continue;
+    const glm::vec3 d = offset[i] - center;
+    const uint32_t base = static_cast<uint32_t>(out.vertices.size() / 6);
+    RenderMesh::Part part;
+    part.name = i < names.size() ? names[i] : std::string();
+    part.firstIndex = static_cast<uint32_t>(out.indices.size());
+    part.indexCount = static_cast<uint32_t>(m.indices.size());
+    part.min = m.min + d;
+    part.max = m.max + d;
+    for (size_t v = 0; v < m.vertices.size(); v += 6) {
+      out.vertices.insert(out.vertices.end(),
+                          {m.vertices[v] + d.x, m.vertices[v + 1] + d.y, m.vertices[v + 2] + d.z, m.vertices[v + 3],
+                           m.vertices[v + 4], m.vertices[v + 5]});
+    }
+    for (uint32_t k : m.indices) out.indices.push_back(base + k);
+    out.min = glm::min(out.min, part.min);
+    out.max = glm::max(out.max, part.max);
+    out.parts.push_back(std::move(part));
+    m = RenderMesh();  // (its memory goes now)
+  }
+  if (out.parts.empty()) out.min = out.max = glm::vec3(0.0f);
+  meshes.clear();
+  return out;
 }
 
 ModelStats modelStats(const Model& model, const RenderMesh& mesh) {

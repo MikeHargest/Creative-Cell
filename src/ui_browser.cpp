@@ -77,6 +77,155 @@ void App::collectionMenuItems(const std::vector<int64_t>& ids) {
   }
 }
 
+// --- sets ---
+
+void App::setMenuItems(const std::vector<int64_t>& ids) {
+  if (ImGui::MenuItem("New Set from Selection...", "Ctrl+G")) newSetFrom(ids);
+  if (!lib_.sets().empty()) ImGui::Separator();
+  for (const ModelSet& s : lib_.sets()) {
+    const bool all = std::all_of(ids.begin(), ids.end(), [&](int64_t id) { return lib_.inSet(s.id, id); });
+    if (ImGui::MenuItem(s.name.c_str(), nullptr, all)) {
+      if (all) lib_.removeFromSet(s.id, ids);
+      else lib_.addToSet(s.id, ids);
+    }
+  }
+}
+
+void App::newSetFrom(const std::vector<int64_t>& ids) {
+  if (ids.empty()) return;
+  newSetAssets_ = ids;
+  newSetCollection_ = source_.kind == SourceKind::Collection ? source_.id : 0;
+  newSetIntoCollection_ = true;
+  newSetOpen_ = true;
+}
+
+void App::openSet(int64_t setId, int64_t fromCollection) {
+  source_ = Source{SourceKind::Set, setId, ""};
+  setParent_ = fromCollection;
+  clearSelection();
+}
+
+void App::setContextMenu(int64_t setId) {
+  const ModelSet* s = lib_.findSet(setId);
+  if (!s) return;
+  if (ImGui::MenuItem("Open")) openSet(setId, source_.kind == SourceKind::Collection ? source_.id : 0);
+  if (ImGui::MenuItem("Rename...")) renameSet_ = setId;
+  if (ImGui::BeginMenu("Add to Collection")) {
+    for (const Collection& c : lib_.collections()) {
+      const bool in = lib_.setInCollection(c.id, setId);
+      if (ImGui::MenuItem(c.name.c_str(), nullptr, in)) {
+        if (in) lib_.removeSetFromCollection(c.id, setId);
+        else lib_.addSetToCollection(c.id, setId);
+      }
+    }
+    if (lib_.collections().empty()) ImGui::TextDisabled("No collections yet");
+    ImGui::EndMenu();
+  }
+  if (source_.kind == SourceKind::Collection && lib_.setInCollection(source_.id, setId) &&
+      ImGui::MenuItem("Remove from This Collection")) {
+    lib_.removeSetFromCollection(source_.id, setId);
+  }
+  ImGui::Separator();
+  if (ImGui::MenuItem("Delete Set")) pendingDeleteSet_ = setId;
+  if (ImGui::IsItemHovered()) tooltip("Only the set; its models stay in the library");
+}
+
+// A collection's sets, as cards the size of the model tiles: a 2x2 of their
+// first models' pictures, a sheet peeking out behind (a pile, not one model).
+// A click opens the set; dragging one onto a collection in the sidebar puts
+// it there too.
+void App::drawSetCards(const std::vector<int64_t>& setIds) {
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float gap = px(6);
+  const int cols = std::max(1, static_cast<int>((avail + gap) / (px(tileSize_) + gap)));
+  const float tileW = std::floor((avail - gap * (cols - 1)) / cols);
+  const float pad = px(4), textPad = px(9), headerH = px(46), cardR = px(3);
+  const float tileH = headerH + (tileW - pad * 2) + pad;
+  const ImVec2 origin(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + px(4));
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  int i = 0;
+  for (int64_t sid : setIds) {
+    const ModelSet* s = lib_.findSet(sid);
+    if (!s) continue;
+    const ImVec2 p(origin.x + (i % cols) * (tileW + gap), origin.y + (i / cols) * (tileH + gap + px(4)));
+    const ImVec2 e(p.x + tileW, p.y + tileH);
+    ++i;
+    ImGui::PushID(static_cast<int>(sid));
+    ImGui::SetCursorScreenPos(p);
+    // A click picks it (the view shows the whole set); a double click opens it.
+    if (ImGui::InvisibleButton("##setCard", ImVec2(tileW, tileH))) {
+      clearSelection();
+      focusedSet_ = sid;
+    }
+    const bool hov = ImGui::IsItemHovered();
+    if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+      openSet(sid, source_.kind == SourceKind::Collection ? source_.id : 0);
+    }
+    const bool picked = focusedSet_ == sid && selection_.empty();
+    if (ImGui::BeginDragDropSource()) {
+      ImGui::SetDragDropPayload("CC_SET", &sid, sizeof sid);
+      ImGui::Text("Set: %s", s->name.c_str());
+      ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginPopupContextItem("##setMenu")) {
+      setContextMenu(sid);
+      ImGui::EndPopup();
+    }
+    // The sheet behind, then the card.
+    dl->AddRectFilled(ImVec2(p.x + px(10), p.y - px(4)), ImVec2(e.x - px(10), p.y + px(8)), col::bg4, cardR);
+    dl->AddRectFilled(p, e, picked ? IM_COL32(38, 38, 38, 255) : hov ? IM_COL32(35, 35, 35, 255) : col::bg2, cardR);
+    if (picked) dl->AddRect(p, e, col::accent, cardR, px(1.5f));
+    else if (hov) dl->AddRect(p, e, col::bg4, cardR);
+    const std::vector<int64_t> members = lib_.setMembers(sid);
+    // Name and count.
+    drawIcon(dl, Icon::Layers, ImVec2(p.x + textPad + px(6), p.y + px(13)), px(12), col::text2);
+    textClipped(dl, fonts.sans, px(13), ImVec2(p.x + textPad + px(18), p.y + px(6)), hov ? col::text : IM_COL32(215, 215, 215, 255),
+                s->name.c_str(), tileW - textPad * 2 - px(18));
+    const std::string meta = std::to_string(members.size()) + (members.size() == 1 ? " model" : " models");
+    dl->AddText(fonts.mono, px(13), ImVec2(p.x + textPad, p.y + px(26)), col::text3, meta.c_str());
+    // The pictures: up to four.
+    const ImVec2 t0(p.x + pad, p.y + headerH), t1(e.x - pad, p.y + headerH + (tileW - pad * 2));
+    dl->AddRectFilled(t0, t1, IM_COL32(19, 19, 19, 255), px(2));
+    std::vector<GLuint> pics;
+    for (int64_t id : members) {
+      const Asset* a = lib_.find(id);
+      if (!a || a->needsAnalysis() || !a->error.empty()) continue;
+      if (const GLuint t = thumbs_->get(id)) pics.push_back(t);
+      if (pics.size() == 4) break;
+    }
+    if (pics.empty()) {
+      drawIcon(dl, Icon::Layers, ImVec2((t0.x + t1.x) * 0.5f, (t0.y + t1.y) * 0.5f), px(26), col::text3);
+    } else if (pics.size() == 1) {
+      dl->AddImage(static_cast<ImTextureID>(pics[0]), t0, t1);
+    } else {
+      // Two or more: a 2x2 grid (two: one row, in the middle; three: the
+      // last one centered under the first two).
+      const float cell = (t1.x - t0.x - px(2)) * 0.5f;
+      const int rowsUsed = pics.size() > 2 ? 2 : 1;
+      const float y0 = t0.y + ((t1.y - t0.y) - (rowsUsed * cell + (rowsUsed - 1) * px(2))) * 0.5f;
+      for (size_t k = 0; k < pics.size(); ++k) {
+        float x = t0.x + (k % 2) * (cell + px(2));
+        if (pics.size() == 3 && k == 2) x = t0.x + (t1.x - t0.x - cell) * 0.5f;
+        const ImVec2 c0(x, y0 + (k / 2) * (cell + px(2)));
+        dl->AddImage(static_cast<ImTextureID>(pics[k]), c0, ImVec2(c0.x + cell, c0.y + cell));
+      }
+    }
+    // A "SET" badge, like the format badge of a model.
+    {
+      const float fs = px(11.5f);
+      const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, "SET");
+      const ImVec2 b0(t0.x + px(6), t0.y + px(6));
+      dl->AddRectFilled(b0, ImVec2(b0.x + bs.x + px(10), b0.y + bs.y + px(6)), IM_COL32(230, 230, 230, 230), px(4));
+      dl->AddText(fonts.mono, fs, ImVec2(b0.x + px(5), b0.y + px(3)), IM_COL32(10, 10, 10, 255), "SET");
+    }
+    if (hov && ImGui::GetCurrentContext()->HoveredIdTimer > 0.6f) tooltip((s->name + "  -  double-click to open").c_str());
+    ImGui::PopID();
+  }
+  const int rows = (i + cols - 1) / cols;
+  ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + rows * (tileH + gap + px(4))));
+  ImGui::Dummy(ImVec2(1, px(2)));
+}
+
 void App::assetContextMenu(int64_t clickedId) {
   if (!ImGui::BeginPopupContextItem("##assetMenu")) return;
   if (ImGui::IsWindowAppearing() && !isSelected(clickedId)) selectOnly(clickedId);
@@ -101,6 +250,13 @@ void App::assetContextMenu(int64_t clickedId) {
   if (source_.kind == SourceKind::Collection && ImGui::MenuItem("Remove from This Collection")) {
     lib_.removeFromCollection(source_.id, ids);
   }
+  if (ImGui::BeginMenu("Add to Set")) {
+    setMenuItems(ids);
+    ImGui::EndMenu();
+  }
+  if (source_.kind == SourceKind::Set && ImGui::MenuItem("Remove from This Set")) {
+    lib_.removeFromSet(source_.id, ids);
+  }
   if (a && !a->error.empty() && ImGui::MenuItem("Try Again")) {
     lib_.setAnalysisError(a->id, "", 0);
   }
@@ -121,7 +277,8 @@ void App::drawBrowser(ImVec2 pos, ImVec2 size) {
                                       col::line);
 
   ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + barH));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(16), px(16)));
+  const float contentPad = viewMode_ == ViewMode::Grid && !visible_.empty() ? px(8) : px(16);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(contentPad, contentPad));
   ImGui::BeginChild("##content", ImVec2(size.x, size.y - barH), ImGuiChildFlags_AlwaysUseWindowPadding);
   ImGui::PopStyleVar();
   static std::string lastSource;
@@ -129,9 +286,20 @@ void App::drawBrowser(ImVec2 pos, ImVec2 size) {
   if (srcSig != lastSource) {
     lastSource = srcSig;
     ImGui::SetScrollY(0.0f);
+    focusedSet_ = 0;  // (a set card picked belongs to the view it was picked in)
   }
+  // A collection's sets come first, each as one card (the search filters
+  // them by name too).
+  std::vector<int64_t> sets;
+  if (source_.kind == SourceKind::Collection) {
+    for (int64_t sid : lib_.setsInCollection(source_.id)) {
+      const ModelSet* s = lib_.findSet(sid);
+      if (s && (!search_[0] || containsNoCase(s->name, search_))) sets.push_back(sid);
+    }
+  }
+  if (!sets.empty()) drawSetCards(sets);
   if (visible_.empty()) {
-    drawEmptyState(countAll_ == 0);
+    if (sets.empty()) drawEmptyState(countAll_ == 0);
   } else if (viewMode_ == ViewMode::Grid) {
     drawGrid();
   } else {
@@ -168,6 +336,9 @@ void App::drawBrowserToolbar(float width) {
         if (c.id == source_.id) title = c.name;
       }
       break;
+    case SourceKind::Set:
+      if (const ModelSet* s = lib_.findSet(source_.id)) title = s->name;
+      break;
     default:
       break;
   }
@@ -188,17 +359,15 @@ void App::drawBrowserToolbar(float width) {
     uiStateDirtyAt_ = ImGui::GetTime();
   }
   place(chipH);
-  if (iconButton("##inspectorToggle", Icon::PanelRight, chipH, inspectorOpen_,
-                 inspectorOpen_ ? "Hide the inspector  (Ctrl+])" : "Show the inspector  (Ctrl+])")) {
-    inspectorOpen_ = !inspectorOpen_;
-    uiStateDirtyAt_ = ImGui::GetTime();
+  // The preview at the right (split, as when its tab is dropped on Library),
+  // or back in a tab of its own.
+  if (iconButton("##inspectorToggle", Icon::PanelRight, chipH, previewDocked_,
+                 previewDocked_ ? "Hide the preview  (Ctrl+])" : "Preview at the right  (Ctrl+])")) {
+    togglePreviewSplit();
   }
   dl->AddLine(ImVec2(rx + px(2), cy - px(9)), ImVec2(rx + px(2), cy + px(9)), col::line);
-  rx -= px(4);
-  // The app's own buttons (there's no top bar).
-  rx = drawAppActions(rx, cy) - px(10);
-  dl->AddLine(ImVec2(rx + px(2), cy - px(9)), ImVec2(rx + px(2), cy + px(9)), col::line);
-  rx -= px(6);
+  rx -= px(10);
+  rx = drawAppActions(rx, cy);  // (empty now: Settings, Import and Rescan live elsewhere)
   const float titleX = p0.x + px(12) + chipH + px(10);
   // View: grid / list.
   place(chipH);
@@ -269,12 +438,13 @@ void App::drawBrowserToolbar(float width) {
       ImGui::EndPopup();
     }
   }
-  // Search.
-  {
-    const float leftLimit = titleX + std::min(px(200), fonts.sans->CalcTextSizeA(px(15), FLT_MAX, 0, title.c_str()).x + px(70));
-    const float w = std::clamp(rx - px(10) - leftLimit, px(120), px(280));
-    place(w);
-    const ImVec2 sp = ImGui::GetCursorScreenPos();
+  // Search: right after the title and its count (placed below, once the
+  // title's width is known); the title gets what's left of the room.
+  const float searchW = std::clamp(
+      rx - px(10) - (titleX + std::min(px(200), fonts.sans->CalcTextSizeA(px(15), FLT_MAX, 0, title.c_str()).x + px(70))),
+      px(120), px(280));
+  auto drawSearch = [&](const ImVec2 sp, const float w) {
+    ImGui::SetCursorScreenPos(sp);
     const ImVec2 se(sp.x + w, sp.y + chipH);
     const bool focused = ImGui::GetID("##search") == ImGui::GetActiveID();
     dl->AddRectFilled(sp, se, col::bg2, px(6));
@@ -298,32 +468,61 @@ void App::drawBrowserToolbar(float width) {
       ImGui::SetCursorScreenPos(ImVec2(se.x - px(25), sp.y + (chipH - px(22)) * 0.5f));
       if (iconButton("##clearSearch", Icon::Close, px(22), false, "Clear")) search_[0] = 0;
     }
-  }
+  };
 
-  // Title and count.
+  // Title and count. A set opened from a collection: "Collection / Set",
+  // the collection's name a way back.
   const float ts = px(15);
-  const float titleRoom = rx - titleX - px(8);
-  const std::string count = formatCount(static_cast<int64_t>(visible_.size()));
-  const float countW = fonts.mono->CalcTextSizeA(px(12.5f), FLT_MAX, 0, count.c_str()).x;
-  textClipped(dl, fonts.sans, ts, ImVec2(titleX, cy - ts * 0.55f), col::text, title.c_str(),
+  float tx = titleX;
+  if (source_.kind == SourceKind::Set && setParent_) {
+    std::string parent;
+    for (const Collection& c : lib_.collections()) {
+      if (c.id == setParent_) parent = c.name;
+    }
+    if (!parent.empty()) {
+      const std::string prefix = parent + "  /  ";
+      ImGui::SetCursorScreenPos(ImVec2(tx, cy - px(12)));
+      const bool back = ImGui::InvisibleButton("##setBack", ImVec2(fonts.sans->CalcTextSizeA(ts, FLT_MAX, 0, parent.c_str()).x, px(24)));
+      const bool hovBack = ImGui::IsItemHovered();
+      if (hovBack) tooltip("Back to the collection  (Esc)");
+      dl->AddText(fonts.sans, ts, ImVec2(tx, cy - ts * 0.55f), hovBack ? col::text : col::text3, prefix.c_str());
+      tx += fonts.sans->CalcTextSizeA(ts, FLT_MAX, 0, prefix.c_str()).x;
+      if (back) source_ = Source{SourceKind::Collection, setParent_, ""};
+    }
+  }
+  const float searchGap = px(20);
+  const float titleRoom = rx - tx - px(8) - searchW - searchGap;
+  // (A collection counts its sets too, as one item each.)
+  const size_t setCount = source_.kind == SourceKind::Collection ? lib_.setsInCollection(source_.id).size() : 0;
+  const std::string count = formatCount(static_cast<int64_t>(visible_.size() + setCount));
+  const float countW = fonts.mono->CalcTextSizeA(px(13.5f), FLT_MAX, 0, count.c_str()).x;
+  textClipped(dl, fonts.sans, ts, ImVec2(tx, cy - ts * 0.55f), col::text, title.c_str(),
               std::max(0.0f, titleRoom - countW - px(10)));
   const float tw = std::min(fonts.sans->CalcTextSizeA(ts, FLT_MAX, 0, title.c_str()).x, std::max(0.0f, titleRoom - countW - px(10)));
+  float titleEnd = tx + tw;
   if (titleRoom > countW + px(30)) {
-    dl->AddText(fonts.mono, px(12.5f), ImVec2(titleX + tw + px(10), cy - px(6)), col::text3, count.c_str());
+    dl->AddText(fonts.mono, px(13.5f), ImVec2(tx + tw + px(10), cy - px(6)), col::text3, count.c_str());
+    titleEnd += px(10) + countW;
   }
+  drawSearch(ImVec2(std::min(titleEnd + searchGap, rx - searchW), cy - chipH * 0.5f), searchW);
 }
 
 void App::drawGrid() {
   const ImGuiStyle& st = ImGui::GetStyle();
   (void)st;
   const float avail = ImGui::GetContentRegionAvail().x;
-  const float gap = px(12);
+  const float gap = px(6);
   const float want = px(tileSize_);
   const int cols = std::max(1, static_cast<int>((avail + gap) / (want + gap)));
   gridColumns_ = cols;
   const float tileW = std::floor((avail - gap * (cols - 1)) / cols);
-  const float infoH = px(52);
-  const float tileH = tileW + infoH;
+  // Card: name and numbers on top, the picture (a square) below them.
+  const float pad = px(4);          // card edge to picture
+  const float textPad = px(9);      // card edge to the text
+  const float headerH = px(46);     // the text block above the picture
+  const float cardR = px(3);        // corner radius of the card
+  const float picR = px(2);         // ... and of the picture
+  const float tileH = headerH + (tileW - pad * 2) + pad;
   const int rows = (static_cast<int>(visible_.size()) + cols - 1) / cols;
   const ImVec2 origin = ImGui::GetCursorScreenPos();
   ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -355,8 +554,11 @@ void App::drawGrid() {
         const ImVec2 p(origin.x + c * (tileW + gap), origin.y + row * (tileH + gap));
         ImGui::SetCursorScreenPos(p);
         ImGui::PushID(static_cast<int>(id));
+        if (a->missing) ImGui::SetNextItemAllowOverlap();  // (its Find / Ignore buttons sit on it)
         ImGui::InvisibleButton("##tile", ImVec2(tileW, tileH));
-        const bool hov = ImGui::IsItemHovered();
+        // (Over the tile or a button on it: the tile counts as hovered.)
+        const bool hov = ImGui::IsItemHovered() ||
+                         (a->missing && ImGui::IsMouseHoveringRect(p, ImVec2(p.x + tileW, p.y + tileH)) && ImGui::IsWindowHovered());
         anyTileHovered |= hov;
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) clickSelect(id, index);
         if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openWithDefaultApp(a->path);
@@ -365,26 +567,25 @@ void App::drawGrid() {
         const bool sel = isSelected(id);
         const ImVec2 e(p.x + tileW, p.y + tileH);
         // Card.
-        dl->AddRectFilled(p, e, sel ? IM_COL32(28, 28, 28, 255) : hov ? IM_COL32(24, 24, 24, 255) : col::bg2, px(8));
+        dl->AddRectFilled(p, e, sel ? IM_COL32(38, 38, 38, 255) : hov ? IM_COL32(35, 35, 35, 255) : col::bg2, cardR);
         if (sel) {
-          dl->AddRect(p, e, id == focused_ ? col::accent : IM_COL32(170, 170, 170, 255), px(8), px(1.5f));
+          dl->AddRect(p, e, id == focused_ ? col::accent : IM_COL32(170, 170, 170, 255), cardR, px(1.5f));
         } else if (hov) {
-          dl->AddRect(p, e, col::bg4, px(8));
+          dl->AddRect(p, e, col::bg4, cardR);
         }
         // Picture.
-        const float pad = px(8);
-        const ImVec2 t0(p.x + pad, p.y + pad), t1(p.x + tileW - pad, p.y + tileW - pad);
-        dl->AddRectFilled(t0, t1, IM_COL32(17, 17, 17, 255), px(6));
+        const ImVec2 t0(p.x + pad, p.y + headerH), t1(p.x + tileW - pad, p.y + headerH + (tileW - pad * 2));
+        dl->AddRectFilled(t0, t1, IM_COL32(19, 19, 19, 255), picR);
         const ImVec2 tc((t0.x + t1.x) * 0.5f, (t0.y + t1.y) * 0.5f);
         GLuint tex = 0;
         if (!a->needsAnalysis() && a->error.empty()) tex = thumbs_->get(id);
         if (tex) {
-          dl->AddImageRounded(static_cast<ImTextureID>(tex), t0, t1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, px(6));
+          dl->AddImageRounded(static_cast<ImTextureID>(tex), t0, t1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, picR);
         } else if (!a->error.empty()) {
           drawIcon(dl, Icon::Warning, tc, px(22), col::text3);
           const char* msg = "Couldn't read";
-          const ImVec2 ms = fonts.sans->CalcTextSizeA(px(12), FLT_MAX, 0, msg);
-          dl->AddText(fonts.sans, px(12), ImVec2(tc.x - ms.x * 0.5f, tc.y + px(18)), col::text3, msg);
+          const ImVec2 ms = fonts.sans->CalcTextSizeA(px(13), FLT_MAX, 0, msg);
+          dl->AddText(fonts.sans, px(13), ImVec2(tc.x - ms.x * 0.5f, tc.y + px(18)), col::text3, msg);
         } else {
           // Waiting for its thumbnail: a quiet pulse.
           const int alpha = a->needsAnalysis() ? 70 + static_cast<int>(50 * std::sin(now * 3.0 + index * 0.4)) : 90;
@@ -393,7 +594,7 @@ void App::drawGrid() {
         // Format badge.
         {
           const std::string fmt = upper(a->ext);
-          const float fs = px(10.5f);
+          const float fs = px(11.5f);
           const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, fmt.c_str());
           const ImVec2 b0(t0.x + px(6), t0.y + px(6));
           dl->AddRectFilled(b0, ImVec2(b0.x + bs.x + px(10), b0.y + bs.y + px(6)), IM_COL32(10, 10, 10, 200), px(4));
@@ -401,24 +602,35 @@ void App::drawGrid() {
         }
         if (a->missing) {
           const char* m = "MISSING";
-          const float fs = px(10.5f);
+          const float fs = px(11.5f);
           const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, m);
           const ImVec2 b0(t1.x - bs.x - px(16), t0.y + px(6));
           dl->AddRectFilled(b0, ImVec2(t1.x - px(6), b0.y + bs.y + px(6)), IM_COL32(230, 230, 230, 230), px(4));
           dl->AddText(fonts.mono, fs, ImVec2(b0.x + px(5), b0.y + px(3)), IM_COL32(10, 10, 10, 255), m);
+          // Find it again / leave it out of the library.
+          const float bgap = px(6);
+          const float bw = std::floor((t1.x - t0.x - px(12) - bgap) * 0.5f);
+          const ImVec2 bp(t0.x + px(6), t1.y - px(6) - px(30));
+          const bool busy = finding_.count(id) != 0;
+          ImGui::SetCursorScreenPos(bp);
+          if (button(busy ? "Looking...##find" : "Find##find", true, bw, Icon::Search, true) && !busy) pendingFind_ = id;
+          if (ImGui::IsItemHovered()) tooltip("Find the file again: in the library, in its folder, or pick it");
+          ImGui::SetCursorScreenPos(ImVec2(bp.x + bw + bgap, bp.y));
+          if (button("Ignore##ignore", false, bw, Icon::Close, true)) pendingIgnore_ = id;
+          if (ImGui::IsItemHovered()) tooltip("Remove from the library (nothing is deleted)");
         }
         // Name and numbers.
-        const float nameY = p.y + tileW + px(2);
-        textClipped(dl, fonts.sans, px(13), ImVec2(p.x + pad + px(2), nameY), sel || hov ? col::text : IM_COL32(215, 215, 215, 255),
-                    a->name.c_str(), tileW - pad * 2);
+        const float nameY = p.y + px(6);
+        textClipped(dl, fonts.sans, px(13), ImVec2(p.x + textPad, nameY), sel || hov ? col::text : IM_COL32(215, 215, 215, 255),
+                    a->name.c_str(), tileW - textPad * 2);
         std::string meta = a->triangles >= 0 ? shortCount(a->triangles) + " tris" : std::string("...");
         const std::string sizeText = formatBytes(a->size);
-        const float ms = px(12);
-        dl->AddText(fonts.mono, ms, ImVec2(p.x + pad + px(2), nameY + px(20)), col::text3, meta.c_str());
+        const float ms = px(13);
+        dl->AddText(fonts.mono, ms, ImVec2(p.x + textPad, nameY + px(20)), col::text3, meta.c_str());
         const float sw = fonts.mono->CalcTextSizeA(ms, FLT_MAX, 0, sizeText.c_str()).x;
         const float mw = fonts.mono->CalcTextSizeA(ms, FLT_MAX, 0, meta.c_str()).x;
-        if (mw + sw + px(16) < tileW - pad * 2) {
-          dl->AddText(fonts.mono, ms, ImVec2(e.x - pad - px(2) - sw, nameY + px(20)), col::text3, sizeText.c_str());
+        if (mw + sw + px(16) < tileW - textPad * 2) {
+          dl->AddText(fonts.mono, ms, ImVec2(e.x - textPad - sw, nameY + px(20)), col::text3, sizeText.c_str());
         }
         if (hov && !ImGui::IsMouseDragging(ImGuiMouseButton_Left) && ImGui::GetCurrentContext()->HoveredIdTimer > 0.6f) {
           tooltip((a->name + "." + a->ext + "\n" + a->path).c_str());
@@ -458,7 +670,7 @@ void App::drawList() {
   for (int c = 0; c < 6; ++c) {
     ImGui::TableSetColumnIndex(c);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
-    ImGui::PushFont(nullptr, px(12));
+    ImGui::PushFont(nullptr, px(13));
     ImGui::TableHeader(ImGui::TableGetColumnName(c));
     ImGui::PopFont();
     ImGui::PopStyleColor();
@@ -511,8 +723,8 @@ void App::drawList() {
       ImGui::PushID(static_cast<int>(id));
       const bool sel = isSelected(id);
       const ImVec2 rp = ImGui::GetCursorScreenPos();
-      ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(34, 34, 34, 255));
-      ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(26, 26, 26, 255));
+      ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(37, 37, 37, 255));
+      ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(30, 30, 30, 255));
       if (ImGui::Selectable("##row", sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
                             ImVec2(0, rowH - px(8)))) {
         clickSelect(id, i);
@@ -525,7 +737,7 @@ void App::drawList() {
       // Small picture, then the name.
       const float th = rowH - px(10);
       const ImVec2 t0(rp.x, rp.y + (rowH - px(8) - th) * 0.5f);
-      dl->AddRectFilled(t0, ImVec2(t0.x + th, t0.y + th), IM_COL32(17, 17, 17, 255), px(4));
+      dl->AddRectFilled(t0, ImVec2(t0.x + th, t0.y + th), IM_COL32(19, 19, 19, 255), px(4));
       GLuint tex = (!a->needsAnalysis() && a->error.empty()) ? thumbs_->get(id) : 0;
       if (tex) {
         dl->AddImageRounded(static_cast<ImTextureID>(tex), t0, ImVec2(t0.x + th, t0.y + th), ImVec2(0, 0), ImVec2(1, 1),
@@ -541,7 +753,7 @@ void App::drawList() {
       auto monoCell = [&](int column, const std::string& text, ImU32 color = col::text2) {
         ImGui::TableSetColumnIndex(column);
         const ImVec2 cp = ImGui::GetCursorScreenPos();
-        textClipped(dl, fonts.mono, px(12.5f), ImVec2(cp.x, rp.y + (rowH - px(8) - px(12.5f)) * 0.5f), color,
+        textClipped(dl, fonts.mono, px(13.5f), ImVec2(cp.x, rp.y + (rowH - px(8) - px(13.5f)) * 0.5f), color,
                     text.c_str(), ImGui::GetContentRegionAvail().x);
       };
       monoCell(1, upper(a->ext));
@@ -562,6 +774,40 @@ void App::drawEmptyState(bool libraryEmpty) {
   const ImVec2 avail = ImGui::GetContentRegionAvail();
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
   ImDrawList* dl = ImGui::GetWindowDrawList();
+  if (libraryUnavailable_) {
+    // The library file couldn't be opened: what happened, and Retry.
+    const ImVec2 c(p0.x + avail.x * 0.5f, p0.y + avail.y * 0.4f);
+    drawIcon(dl, Icon::Warning, ImVec2(c.x, c.y - px(34)), px(30), col::warn);
+    const char* title = "The library couldn't be opened";
+    const ImVec2 ts = fonts.sans->CalcTextSizeA(px(17), FLT_MAX, 0, title);
+    dl->AddText(fonts.sans, px(17), ImVec2(c.x - ts.x * 0.5f, c.y), col::text, title);
+    // The reason: lines of its own, centered, wrapped to the panel.
+    float y = c.y + px(32);
+    const float wrap = std::min(avail.x - px(48), px(560));
+    const char* s = libraryError_.c_str();
+    while (*s) {
+      const char* nl = std::strchr(s, '\n');
+      const std::string para = nl ? std::string(s, nl) : std::string(s);
+      s = nl ? nl + 1 : s + para.size();
+      if (para.empty()) continue;
+      const char* p = para.c_str();
+      const char* end = p + para.size();
+      while (p < end) {
+        const char* lineEnd = fonts.sans->CalcWordWrapPosition(textSize(), p, end, wrap);
+        if (lineEnd == p) lineEnd = end;
+        const std::string line(p, lineEnd);
+        const ImVec2 ls = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, line.c_str());
+        dl->AddText(fonts.sans, textSize(), ImVec2(c.x - ls.x * 0.5f, y), col::text2, line.c_str());
+        y += px(22);
+        p = lineEnd;
+        while (p < end && *p == ' ') ++p;
+      }
+    }
+    const float bw = px(132);
+    ImGui::SetCursorScreenPos(ImVec2(c.x - bw * 0.5f, y + px(16)));
+    if (button("Retry", true, bw, Icon::Refresh, true)) retryLibrary();
+    return;
+  }
   if (libraryEmpty) {
     // A big drop area: the first thing to do is bring models in.
     const ImVec2 b0(p0.x, p0.y), b1(p0.x + avail.x, p0.y + avail.y - px(4));
@@ -595,7 +841,7 @@ void App::drawEmptyState(bool libraryEmpty) {
       std::vector<std::string> files = openModelFilesDialog(window_);
       if (!files.empty()) importPaths(files);
     }
-    centered(fonts.mono, px(12), c.y + px(156), col::text3, "FBX  OBJ  GLTF  GLB  STL");
+    centered(fonts.mono, px(13), c.y + px(156), col::text3, "FBX  OBJ  GLTF  GLB  STL");
     return;
   }
   const ImVec2 c(p0.x + avail.x * 0.5f, p0.y + avail.y * 0.4f);
@@ -609,6 +855,9 @@ void App::drawEmptyState(bool libraryEmpty) {
     line = "Drag models onto it in the sidebar, or drop files here while it's open";
   } else if (source_.kind == SourceKind::Recent) {
     line = "Nothing was added in the last 7 days";
+  } else if (source_.kind == SourceKind::Set) {
+    title = "This set is empty";
+    line = "Select models, then right-click > Add to Set, or drag them onto it in the sidebar";
   }
   drawIcon(dl, Icon::Search, ImVec2(c.x, c.y - px(30)), px(24), col::text3);
   const ImVec2 ts = fonts.sans->CalcTextSizeA(px(15), FLT_MAX, 0, title);

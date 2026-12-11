@@ -85,7 +85,7 @@ bool navCube(const char* id, ImVec2 origin, float size, const glm::mat4& view, C
   }
 
   ImFont* font = ui::fonts.sans;
-  const float labelSize = std::max(8.0f, size * 0.095f);
+  const float labelSize = std::max(10.0f, size * 0.125f);
   for (const Face& f : kFaces) {
     const float facing = (rot * f.n).z;
     if (facing <= 0.01f) continue;

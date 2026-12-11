@@ -21,6 +21,7 @@
 #include "stb/stb_image_write.h"
 #include "ui_style.h"
 #include "util.h"
+#include "window_frame.h"
 
 namespace {
 App* g_app = nullptr;
@@ -113,6 +114,7 @@ void drawFrame(GLFWwindow* window, int& w, int& h) {
   g_inFrame = true;
   ImGui_ImplOpenGL3_NewFrame();
   ImGui_ImplGlfw_NewFrame();
+  g_app->injectTestInput();  // (after the backend's own mouse position: --click wins)
   ImGui::NewFrame();
   g_app->frame();
   ImGui::Render();
@@ -177,6 +179,14 @@ LaunchOptions parseArgs() {
       o.selectIndex = std::atoi(next().c_str());
     } else if (a == "--import") {
       o.importPaths.push_back(next());
+    } else if (a == "--settings") {
+      o.settings = true;
+    } else if (a == "--click") {
+      float x = 0, y = 0;
+      if (std::sscanf(next().c_str(), "%f,%f", &x, &y) == 2) o.clicks.push_back(ImVec4(x, y, x, y));
+    } else if (a == "--drag") {
+      float x = 0, y = 0, z = 0, w = 0;
+      if (std::sscanf(next().c_str(), "%f,%f,%f,%f", &x, &y, &z, &w) == 4) o.clicks.push_back(ImVec4(x, y, z, w));
     } else if (a.rfind("--", 0) != 0) {
       // Given to the exe (Explorer's Open, a drop on the icon): a file is
       // looked at in the viewer, a folder goes into the library.
@@ -219,6 +229,13 @@ int main() {
   }
   g_window = window;
   darkTitleBar(window);
+  // No system title bar: the tab strip is the window's top (see window_frame.h).
+  // (Screenshots of the window for checks keep it simple, too.)
+  winframe::onActivity = [] {
+    touched();
+    glfwPostEmptyEvent();
+  };
+  winframe::install(glfwGetWin32Window(window));
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
   if (!glx::init()) {

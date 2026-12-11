@@ -8,6 +8,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+
+#include <misc/freetype/imgui_freetype.h>
 #include <string>
 
 #include "util.h"
@@ -21,26 +23,34 @@ float g_scale = 1.0f;
 
 ImVec4 v4(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
 
-std::string fontPath(const char* name) {
-  std::error_code ec;
-  const std::filesystem::path installed = exeDir() / "assets" / "fonts" / name;
-  if (std::filesystem::exists(installed, ec)) return pathU8(installed);
-  return std::string(CC_ASSETS_DIR "/fonts/") + name;
-}
+std::string fontPath(const char* name) { return assetFile((std::string("fonts/") + name).c_str()); }
 }  // namespace
+
+// A file of assets/: beside the exe when installed, else in the source tree.
+std::string assetFile(const char* relative) {
+  std::error_code ec;
+  const std::filesystem::path installed = exeDir() / "assets" / relative;
+  if (std::filesystem::exists(installed, ec)) return pathU8(installed);
+  return std::string(CC_ASSETS_DIR "/") + relative;
+}
 
 float s() { return g_scale; }
 void setScale(float scale) { g_scale = scale > 0.5f ? scale : 1.0f; }
 
 float textSize() { return px(14.0f); }
-float smallSize() { return px(12.5f); }
+float smallSize() { return px(13.5f); }
 float monoSize() { return px(13.0f); }
 
 void loadFonts() {
   ImGuiIO& io = ImGui::GetIO();
   ImFontConfig cfg;
   cfg.OversampleH = 2;
-  fonts.sans = io.Fonts->AddFontFromFileTTF(fontPath("Inter.ttf").c_str(), textSize(), &cfg);
+  // Light hinting: glyphs snap to the pixel grid vertically only, so small
+  // text stays crisp without the full hinter's uneven stems and spacing.
+  // Inter's 18 pt static cut, Medium: drawn for small sizes, and the extra
+  // weight keeps light-on-dark text from looking thin.
+  cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+  fonts.sans = io.Fonts->AddFontFromFileTTF(fontPath("Inter-Medium.ttf").c_str(), textSize(), &cfg);
   if (!fonts.sans) fonts.sans = io.Fonts->AddFontDefault();
   fonts.mono = io.Fonts->AddFontFromFileTTF(fontPath("JetBrainsMono-Regular.ttf").c_str(), monoSize(), &cfg);
   if (!fonts.mono) fonts.mono = fonts.sans;
@@ -75,7 +85,7 @@ void applyStyle() {
   c[ImGuiCol_TextDisabled] = v4(col::text3);
   c[ImGuiCol_WindowBg] = v4(col::bg1);
   c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-  c[ImGuiCol_PopupBg] = v4(IM_COL32(18, 18, 18, 250));
+  c[ImGuiCol_PopupBg] = v4(IM_COL32(36, 36, 36, 250));
   c[ImGuiCol_Border] = v4(col::line);
   c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
   c[ImGuiCol_FrameBg] = v4(col::bg2);
@@ -86,17 +96,19 @@ void applyStyle() {
   c[ImGuiCol_TitleBgCollapsed] = v4(col::bg1);
   c[ImGuiCol_MenuBarBg] = v4(col::bg1);
   c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-  c[ImGuiCol_ScrollbarGrab] = v4(IM_COL32(48, 48, 48, 255));
+  c[ImGuiCol_ScrollbarGrab] = v4(IM_COL32(62, 62, 62, 255));
   c[ImGuiCol_ScrollbarGrabHovered] = v4(IM_COL32(70, 70, 70, 255));
   c[ImGuiCol_ScrollbarGrabActive] = v4(IM_COL32(90, 90, 90, 255));
   c[ImGuiCol_CheckMark] = v4(col::accent);
+  c[ImGuiCol_CheckboxSelectedBg] = v4(IM_COL32(70, 70, 70, 255));  // (ImGui's default is blue)
+  c[ImGuiCol_DragDropTarget] = v4(IM_COL32(230, 230, 230, 200));     // (... and yellow)
   c[ImGuiCol_SliderGrab] = v4(IM_COL32(120, 120, 120, 255));
   c[ImGuiCol_SliderGrabActive] = v4(col::accent);
   c[ImGuiCol_Button] = v4(col::bg2);
   c[ImGuiCol_ButtonHovered] = v4(col::bg3);
   c[ImGuiCol_ButtonActive] = v4(col::bg4);
   c[ImGuiCol_Header] = v4(col::bg3);
-  c[ImGuiCol_HeaderHovered] = v4(IM_COL32(26, 26, 26, 255));
+  c[ImGuiCol_HeaderHovered] = v4(IM_COL32(30, 30, 30, 255));
   c[ImGuiCol_HeaderActive] = v4(col::bg4);
   c[ImGuiCol_Separator] = v4(col::line);
   c[ImGuiCol_SeparatorHovered] = v4(IM_COL32(90, 90, 90, 255));
@@ -396,7 +408,7 @@ bool sectionHeader(const char* label, Icon right, bool withButton, const char* t
   const float w = ImGui::GetContentRegionAvail().x;
   const float h = px(26);
   ImGui::Dummy(ImVec2(w - (withButton ? px(22) : 0.0f), h));
-  const float fs = px(11.5f);
+  const float fs = px(12.5f);
   dl->AddText(fonts.sans, fs, ImVec2(pos.x + px(4), pos.y + (h - fs) * 0.5f), col::text3, label);
   bool clicked = false;
   if (withButton) {
@@ -422,7 +434,7 @@ bool foldHeader(const char* label, bool& open, Icon right, bool withButton, cons
   if (hov) dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), col::bg2, px(5));
   const ImU32 fg = hov ? col::text2 : col::text3;
   drawIcon(dl, open ? Icon::ChevronDown : Icon::ChevronRight, ImVec2(pos.x + px(9), pos.y + h * 0.5f), px(10), fg);
-  const float fs = px(11.5f);
+  const float fs = px(12.5f);
   dl->AddText(fonts.sans, fs, ImVec2(pos.x + px(20), pos.y + (h - fs) * 0.5f), fg, label);
   bool clicked = false;
   if (withButton) {

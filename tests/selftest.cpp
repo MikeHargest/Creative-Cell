@@ -187,6 +187,130 @@ int main() {
     check(again.assets().empty() && again.folders().empty(), "folder removed with its assets");
   }
 
+  // --- excluded folders ---
+  {
+    Library lib;
+    std::string err;
+    check(lib.open(root / L"excl.db", err), "exclude: library opens");
+    const int64_t f = lib.addFolder(pathU8(models));
+    lib.syncFolder(f, files);
+    const size_t before = lib.assets().size();
+    const int gone = lib.excludeFolder(pathU8(sub));
+    check(gone >= 1 && lib.assets().size() == before - gone, "exclude: its models leave the library");
+    check(lib.isExcluded(pathU8(sub / L"x.obj")) && !lib.isExcluded(pathU8(models / L"x.obj")), "exclude: inside it, not beside it");
+    lib.syncFolder(f, files);
+    check(lib.assets().size() == before - gone, "exclude: a scan doesn't bring them back");
+    const std::vector<std::string> skip = lib.excludedFolders();
+    check(scanFolder(pathU8(models), nullptr, &skip).size() == files.size() - gone, "exclude: the scanner skips it");
+    lib.close();
+    Library again;
+    check(again.open(root / L"excl.db", err) && again.excludedFolders().size() == 1, "exclude: persisted");
+    again.includeFolder(again.excludedFolders()[0]);
+    again.syncFolder(f, files);
+    check(again.assets().size() == before, "exclude: included again, they're back");
+  }
+
+  // --- a set laid out on a table ---
+  {
+    Model cube;
+    std::string err;
+    loadModel(pathU8(models / L"cube.obj"), cube, err);  // (-1..1)
+    std::vector<RenderMesh> ms;
+    for (int i = 0; i < 7; ++i) ms.push_back(buildRenderMesh(cube));
+    const size_t oneIdx = ms[0].indices.size();
+    const RenderMesh t = layoutOnTable(ms, {"a", "b", "c", "d", "e", "f", "g"});
+    check(t.parts.size() == 7 && t.parts[0].name == "a", "table: one part per model, named");
+    check(t.indices.size() == oneIdx * 7, "table: every model's triangles");
+    check(std::abs(t.min.y) < 1e-5f, "table: models stand on the floor");
+    bool apart = true;
+    for (size_t i = 0; i < t.parts.size(); ++i) {
+      for (size_t j = i + 1; j < t.parts.size(); ++j) {
+        const RenderMesh::Part &p = t.parts[i], &q = t.parts[j];
+        const bool overlap = p.min.x < q.max.x - 1e-4f && q.min.x < p.max.x - 1e-4f && p.min.z < q.max.z - 1e-4f &&
+                             q.min.z < p.max.z - 1e-4f;
+        apart &= !overlap;
+      }
+    }
+    check(apart, "table: no two models overlap");
+    check(t.parts[1].min.x > t.parts[0].min.x && std::abs(t.parts[1].min.z - t.parts[0].min.z) < 1e-4f,
+          "table: left to right in a row");
+    check(t.max.z - t.min.z > 2.0f + 1e-3f, "table: seven cubes take more than one row");
+    check(std::abs((t.min.x + t.max.x) * 0.5f) < 1e-3f && std::abs((t.min.z + t.max.z) * 0.5f) < 1e-3f,
+          "table: centered on the origin");
+    check(ms.empty(), "table: the inputs are used up");
+  }
+
+  // --- sets ---
+  {
+    Library lib;
+    std::string err;
+    check(lib.open(root / L"sets.db", err), "sets: library opens");
+    const int64_t f = lib.addFolder(pathU8(models));
+    lib.syncFolder(f, files);
+    const int64_t a = lib.findByPath(files[0].path)->id, b = lib.findByPath(files[1].path)->id;
+    const int64_t bolts = lib.createSet("Bolts");
+    lib.addToSet(bolts, {a, b});
+    check(lib.setSize(bolts) == 2 && lib.inSet(bolts, a) && lib.inSet(bolts, b), "sets: two models in a set");
+    check(lib.setsOf(a).size() == 1 && lib.setsOf(a)[0] == bolts, "sets: a model knows its sets");
+    const int64_t hs = lib.createCollection("Hard surface");
+    lib.addSetToCollection(hs, bolts);
+    check(lib.setInCollection(hs, bolts) && lib.setsInCollection(hs).size() == 1, "sets: a set in a collection");
+    check(lib.collectionSize(hs) == 1, "sets: a set counts as one item of its collection");
+    lib.setHidden({b}, true);
+    check(lib.setSize(bolts) == 1, "sets: a removed model isn't counted");
+    lib.setHidden({b}, false);
+    lib.renameSet(bolts, "M6 bolts");
+    lib.close();
+    Library again;
+    check(again.open(root / L"sets.db", err), "sets: library reopens");
+    check(again.findSet(bolts) && again.findSet(bolts)->name == "M6 bolts", "sets: name persisted");
+    check(again.setSize(bolts) == 2 && again.setInCollection(hs, bolts), "sets: members and collection persisted");
+    again.forget({a});
+    check(again.setSize(bolts) == 1, "sets: a forgotten model leaves its sets");
+    again.deleteCollection(hs);
+    check(again.findSet(bolts) != nullptr, "sets: deleting a collection keeps its sets");
+    again.deleteSet(bolts);
+    check(!again.findSet(bolts) && again.find(b) != nullptr, "sets: deleting a set keeps its models");
+  }
+
+  // --- a missing file found again (relink) ---
+  {
+    Library lib;
+    std::string err;
+    check(lib.open(root / L"relink.db", err), "relink: library opens");
+    const int64_t f = lib.addFolder(pathU8(models));
+    lib.syncFolder(f, files);
+    const int64_t c = lib.createCollection("Kept");
+    // The entry follows the file: a path the library doesn't know.
+    const int64_t a = lib.findByPath(files[0].path)->id;
+    lib.addToCollection(c, {a});
+    lib.setMissing(a, true);
+    const std::string moved = pathU8(root / L"moved" / u8(files[0].path).filename());
+    FileEntry fe = files[0];
+    fe.path = moved;
+    check(lib.relink(a, fe) == a, "relink: the same entry");
+    check(lib.find(a) && !lib.find(a)->missing && lib.find(a)->path == normalizePath(moved), "relink: new path, not missing");
+    check(lib.findByPath(normalizePath(moved)) && lib.findByPath(normalizePath(moved))->id == a, "relink: found by its new path");
+    check(!lib.findByPath(files[0].path), "relink: the old path is gone");
+    check(lib.inCollection(c, a), "relink: collections kept");
+    // The file is in the library already (a scan found it at its new place): one entry.
+    const int64_t b = lib.findByPath(files[1].path)->id;
+    lib.addToCollection(c, {b});
+    lib.setMissing(b, true);
+    FileEntry copy = files[1];
+    copy.path = pathU8(root / L"moved2" / u8(files[1].path).filename());
+    const int64_t found = lib.addFile(copy);
+    const size_t before = lib.assets().size();
+    check(lib.relink(b, copy) == found, "relink to a known file: that entry");
+    check(!lib.find(b) && lib.assets().size() == before - 1, "relink to a known file: the old entry goes");
+    check(lib.inCollection(c, found), "relink to a known file: collections move over");
+    lib.close();
+    Library again;
+    check(again.open(root / L"relink.db", err), "relink: library reopens");
+    check(again.find(a) && again.find(a)->path == normalizePath(moved), "relink: new path persisted");
+    check(!again.find(b) && again.inCollection(c, found), "relink: merge persisted");
+  }
+
   // --- jobs ---
   {
     Jobs jobs(2);

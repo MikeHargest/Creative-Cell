@@ -108,6 +108,7 @@ add_executable(creative_cell
   src/shell_integration.cpp
   src/ui_viewer_mode.cpp
   src/stb_impl.cpp
+  src/window_frame.cpp
   installer/app.rc
   ${imgui_SOURCE_DIR}/imgui.cpp
   ${imgui_SOURCE_DIR}/imgui_draw.cpp

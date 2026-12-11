@@ -12,7 +12,9 @@ Jobs::Jobs(int threads) {
   for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { worker(); });
 }
 
-Jobs::~Jobs() {
+Jobs::~Jobs() { stop(); }
+
+void Jobs::stop() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stop_ = true;
@@ -20,7 +22,9 @@ Jobs::~Jobs() {
     normal_.clear();
   }
   wake_.notify_all();
-  for (std::thread& t : threads_) t.join();
+  for (std::thread& t : threads_) {
+    if (t.joinable()) t.join();
+  }
 }
 
 void Jobs::run(std::function<void()> job, bool urgent) {

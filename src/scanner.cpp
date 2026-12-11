@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 
+#include <unordered_set>
+
 #include "model_loader.h"
 #include "util.h"
 
@@ -25,8 +27,14 @@ bool modelName(const wchar_t* name) {
 }
 }  // namespace
 
-std::vector<FileEntry> scanFolder(const std::string& folder, const std::atomic<bool>* cancel) {
+std::vector<FileEntry> scanFolder(const std::string& folder, const std::atomic<bool>* cancel,
+                                  const std::vector<std::string>* skip) {
   std::vector<FileEntry> out;
+  // Excluded folders aren't gone into at all (a build tree can be huge).
+  std::unordered_set<std::string> skipped;
+  if (skip) {
+    for (const std::string& s : *skip) skipped.insert(lower(s));
+  }
   std::vector<std::wstring> stack{toWide(folder)};
   while (!stack.empty()) {
     if (cancel && cancel->load()) break;
@@ -41,7 +49,9 @@ std::vector<FileEntry> scanFolder(const std::string& folder, const std::atomic<b
       if (n[0] == L'.') continue;  // ".", "..", ".git", ...
       const std::wstring full = dir + L"\\" + n;
       if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) stack.push_back(full);  // no junction loops
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // no junction loops
+        if (!skipped.empty() && skipped.count(lower(toUtf8(full)))) continue;
+        stack.push_back(full);
       } else if (modelName(n)) {
         FileEntry e;
         e.path = toUtf8(full);

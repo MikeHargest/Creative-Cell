@@ -17,6 +17,11 @@ class Jobs {
   explicit Jobs(int threads = 0);
   ~Jobs();
 
+  // Drops what is queued and waits for the running jobs to end; the object
+  // stays valid meanwhile (a job finishing may still call post()). The
+  // owner calls it before letting go of its pointer to the Jobs.
+  void stop();
+
   void run(std::function<void()> job, bool urgent = false);
   void post(std::function<void()> onMain);
   // Called (on the posting thread) after each post(): wakes the main loop.

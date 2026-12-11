@@ -27,7 +27,7 @@ RowState sideRow(const char* id, Icon icon, const char* label, int count, bool s
   if (selected) {
     dl->AddRectFilled(p, e, col::bg3, px(6));
   } else if (hov) {
-    dl->AddRectFilled(p, e, IM_COL32(22, 22, 22, 255), px(6));
+    dl->AddRectFilled(p, e, IM_COL32(30, 30, 30, 255), px(6));
   }
   float x = p.x + px(8) + indent;
   const float cy = p.y + h * 0.5f;
@@ -47,8 +47,8 @@ RowState sideRow(const char* id, Icon icon, const char* label, int count, bool s
   char buf[32] = "";
   if (count >= 0) {
     std::snprintf(buf, sizeof buf, "%s", formatCount(count).c_str());
-    countW = fonts.mono->CalcTextSizeA(px(12), FLT_MAX, 0, buf).x;
-    dl->AddText(fonts.mono, px(12), ImVec2(e.x - px(10) - countW, cy - px(6.5f)), selected ? col::text2 : col::text3, buf);
+    countW = fonts.mono->CalcTextSizeA(px(13), FLT_MAX, 0, buf).x;
+    dl->AddText(fonts.mono, px(13), ImVec2(e.x - px(10) - countW, cy - px(6.5f)), selected ? col::text2 : col::text3, buf);
   }
   textClipped(dl, fonts.sans, textSize(), ImVec2(x, cy - textSize() * 0.5f), selected || hov ? col::text : fg, label,
               e.x - x - countW - px(18));
@@ -63,14 +63,16 @@ std::string lastPart(const std::string& path) {
 }  // namespace
 
 void App::drawSidebar(ImVec2 pos, ImVec2 size) {
-  beginPanel("##sidebar", pos, size, col::bg1, ImVec2(px(10), px(8)));
+  beginPanel("##sidebar", pos, size, col::bg0, ImVec2(px(10), px(8)));
   ImDrawList* panelDl = ImGui::GetWindowDrawList();
   panelDl->AddLine(ImVec2(pos.x + size.x - 1, pos.y), ImVec2(pos.x + size.x - 1, pos.y + size.y), col::line);
 
-  // Workspaces: the library; the marketplace keeps its place for later.
-  {
-    const float w = ImGui::GetContentRegionAvail().x, h = px(34);
-    auto workspace = [&](const char* id, Icon icon, const char* label, bool active, bool enabled, const char* badge) {
+  // The marketplace keeps its place for later: bottom left, under the lists.
+  // (The library is the first tab in the strip above.)
+  const float wsW = ImGui::GetContentRegionAvail().x, wsH = px(34);
+  const float wsBlockH = wsH + px(10);
+  const float w = wsW, h = wsH;
+  auto workspace = [&](const char* id, Icon icon, const char* label, bool active, bool enabled, const char* badge) {
       const ImVec2 p = ImGui::GetCursorScreenPos();
       ImGui::BeginDisabled(!enabled);
       ImGui::InvisibleButton(id, ImVec2(w, h));
@@ -81,30 +83,23 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
         panelDl->AddRectFilled(p, e, col::bg3, px(6));
         panelDl->AddRectFilled(ImVec2(p.x, p.y + px(9)), ImVec2(p.x + px(2.5f), e.y - px(9)), col::accent, px(2));
       } else if (hov && enabled) {
-        panelDl->AddRectFilled(p, e, IM_COL32(22, 22, 22, 255), px(6));
+        panelDl->AddRectFilled(p, e, IM_COL32(30, 30, 30, 255), px(6));
       }
       const float cy = p.y + h * 0.5f;
       const ImU32 fg = active ? col::text : enabled ? col::text2 : col::text3;
       drawIcon(panelDl, icon, ImVec2(p.x + px(19), cy), px(15), fg);
       panelDl->AddText(fonts.sans, px(14), ImVec2(p.x + px(36), cy - px(7.5f)), fg, label);
       if (badge) {
-        const float bw = fonts.mono->CalcTextSizeA(px(10.5f), FLT_MAX, 0, badge).x + px(10);
+        const float bw = fonts.mono->CalcTextSizeA(px(11.5f), FLT_MAX, 0, badge).x + px(10);
         const ImVec2 b0(e.x - bw - px(10), cy - px(8));
         panelDl->AddRect(b0, ImVec2(b0.x + bw, b0.y + px(16)), col::bg4, px(3));
-        panelDl->AddText(fonts.mono, px(10.5f), ImVec2(b0.x + px(5), b0.y + px(3)), col::text3, badge);
+        panelDl->AddText(fonts.mono, px(11.5f), ImVec2(b0.x + px(5), b0.y + px(3)), col::text3, badge);
       }
       if (!enabled && hov) tooltip("Marketplace is planned for a later version");
     };
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, px(2)));
-    workspace("##wsLibrary", Icon::Layers, "Library", true, true, nullptr);
-    workspace("##wsMarket", Icon::Store, "Marketplace", false, false, "SOON");
-    ImGui::PopStyleVar();
-    const ImVec2 sp = ImGui::GetCursorScreenPos();
-    ImGui::Dummy(ImVec2(w, px(8)));
-    panelDl->AddLine(ImVec2(pos.x, sp.y + px(4)), ImVec2(pos.x + size.x - 1, sp.y + px(4)), col::line);
-  }
 
-  ImGui::BeginChild("##sideScroll", ImVec2(0, pos.y + size.y - ImGui::GetCursorScreenPos().y - px(8)), 0);
+  // The lists take all the room above the marketplace row.
+  ImGui::BeginChild("##sideScroll", ImVec2(0, pos.y + size.y - ImGui::GetCursorScreenPos().y - px(8) - wsBlockH), 0);
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, px(2)));
 
   // --- the models ---
@@ -133,6 +128,8 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
 
   // --- folders ---
   ImGui::Dummy(ImVec2(0, px(10)));
+  const ImVec2 foldersHeader = ImGui::GetCursorScreenPos();
+  const float foldersW = ImGui::GetContentRegionAvail().x;
   if (sectionHeader("FOLDERS", Icon::Plus, true, "Watch a folder")) {
     const std::string dir = pickFolderDialog(window_, "Add Folder");
     if (!dir.empty()) {
@@ -141,6 +138,13 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
       importPaths({dir});
       copyOnImport_ = keep;
     }
+  }
+  if (!lib_.folders().empty()) {
+    // Rescan every watched folder: next to the "+" (new, changed and missing files).
+    const ImVec2 after = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(ImVec2(foldersHeader.x + foldersW - px(22) - px(24), foldersHeader.y + px(2)));
+    if (iconButton("##rescanAll", Icon::Refresh, px(22), scansInFlight_ > 0, "Rescan folders")) scanAll();
+    ImGui::SetCursorScreenPos(after);
   }
   if (lib_.folders().empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
@@ -195,6 +199,12 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
         }
         if (ImGui::BeginPopupContextItem("##subMenu")) {
           if (ImGui::MenuItem("Show in Explorer")) revealInExplorer(n.path);
+          ImGui::Separator();
+          if (ImGui::MenuItem("Exclude from Library")) pendingExclude_ = n.path;
+          if (ImGui::IsItemHovered()) {
+            tooltip("Its models (and its subfolders') leave the library and scans skip it;\n"
+                    "the files stay on disk. Settings > Watched Folders brings it back.");
+          }
           ImGui::EndPopup();
         }
         if (nOpen) drawNodes(n.children, indent + px(14));
@@ -247,6 +257,11 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
         moveId = *static_cast<const int64_t*>(pl->Data);
         moveTo = static_cast<int>(i);
       }
+      if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("CC_SET")) {
+        const int64_t sid = *static_cast<const int64_t*>(pl->Data);
+        lib_.addSetToCollection(c.id, sid);
+        if (const ModelSet* s = lib_.findSet(sid)) toast("Set \"" + s->name + "\" put in " + c.name);
+      }
       ImGui::EndDragDropTarget();
     }
     if (ImGui::BeginPopupContextItem("##colMenu")) {
@@ -260,8 +275,58 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
   if (deleteCollection) lib_.deleteCollection(deleteCollection);
   if (moveId) lib_.moveCollection(moveId, moveTo);
 
+  // --- sets ---
+  ImGui::Dummy(ImVec2(0, px(10)));
+  if (sectionHeader("SETS", Icon::Plus, true, "New set from the selected models  (Ctrl+G)")) {
+    if (selection_.empty()) toast("Select the models for the set first");
+    else newSetFrom(selectedIds());
+  }
+  if (lib_.sets().empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(6));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted("Models that go together: select several, then right-click > Add to Set");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+  }
+  const std::vector<ModelSet> setsCopy = lib_.sets();  // (a copy: rows may change it)
+  for (const ModelSet& s : setsCopy) {
+    ImGui::PushID(static_cast<int>(s.id) + 0x40000000);
+    const bool sel = source_.kind == SourceKind::Set && source_.id == s.id;
+    if (sideRow("##set", Icon::Layers, s.name.c_str(), lib_.setSize(s.id), sel, 0, 0) == RowState::Clicked) {
+      if (!sel) openSet(s.id, 0);
+    }
+    // Models dropped on it join it; dragged onto a collection, it goes there.
+    if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoPreviewTooltip)) {
+      ImGui::SetDragDropPayload("CC_SET", &s.id, sizeof s.id);
+      ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginDragDropTarget()) {
+      if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("CC_ASSETS")) {
+        const int64_t* ids = static_cast<const int64_t*>(pl->Data);
+        std::vector<int64_t> v(ids, ids + pl->DataSize / sizeof(int64_t));
+        lib_.addToSet(s.id, v);
+        toast("Added " + std::to_string(v.size()) + " to " + s.name);
+      }
+      ImGui::EndDragDropTarget();
+    }
+    if (ImGui::BeginPopupContextItem("##setMenu")) {
+      setContextMenu(s.id);
+      ImGui::EndPopup();
+    }
+    ImGui::PopID();
+  }
+
   ImGui::PopStyleVar();
   ImGui::EndChild();
+
+  // Marketplace, bottom left, under a separator.
+  {
+    const float rowY = pos.y + size.y - px(8) - wsH;
+    panelDl->AddLine(ImVec2(pos.x, rowY - px(5)), ImVec2(pos.x + size.x - 1, rowY - px(5)), col::line);
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), rowY));
+    workspace("##wsMarket", Icon::Store, "Marketplace", false, false, "SOON");
+  }
 
   endPanel();
 }

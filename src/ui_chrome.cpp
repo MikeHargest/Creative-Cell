@@ -15,51 +15,19 @@
 using namespace ui;
 
 float App::drawAppActions(float rx, float cy) {
-  ImDrawList* dl = ImGui::GetWindowDrawList();
-  const float btn = px(28);
-  rx -= btn;
-  ImGui::SetCursorScreenPos(ImVec2(rx, cy - btn * 0.5f));
-  if (iconButton("##settings", Icon::Gear, btn, settingsOpen_, "Settings  (Ctrl+,)")) settingsOpen_ = true;
-
-  const char* importLabel = "Import";
-  const float iw = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, importLabel).x + px(20) + px(24);
-  rx -= iw + px(8);
-  ImGui::SetCursorScreenPos(ImVec2(rx, cy - px(15)));
-  if (button(importLabel, true, iw, Icon::Import, true)) ImGui::OpenPopup("##import");
-  ImGui::SetNextWindowPos(ImVec2(rx + iw, cy + px(20)), ImGuiCond_Always, ImVec2(1, 0));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(6), px(6)));
-  if (ImGui::BeginPopup("##import")) {
-    if (ImGui::MenuItem("Add files...", "Ctrl+I")) {
-      std::vector<std::string> files = openModelFilesDialog(window_);
-      if (!files.empty()) importPaths(files);
-    }
-    if (ImGui::MenuItem("Add folder...")) {
-      const std::string dir = pickFolderDialog(window_, "Add Folder");
-      if (!dir.empty()) importPaths({dir});
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Copy into library folder", nullptr, copyOnImport_)) {
-      copyOnImport_ = !copyOnImport_;
-      uiStateDirtyAt_ = ImGui::GetTime();
-    }
-    if (ImGui::IsItemHovered()) {
-      tooltip(copyOnImport_ ? "Imported files are copied into the library folder first"
-                            : "Files are indexed where they are (nothing is copied)");
-    }
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
-    ImGui::TextUnformatted("Or drop files and folders on the window");
-    ImGui::PopStyleColor();
-    ImGui::EndPopup();
-  }
-  ImGui::PopStyleVar();
+  // Nothing here any more: Settings is the gear tab at the left of the tab
+  // strip; rescanning is by FOLDERS in the sidebar; models come in by a drop
+  // on the window, Ctrl+I, the "+" by FOLDERS or the empty library's buttons
+  // (copying on import: Settings > Import).
+  (void)cy;
   return rx;
 }
 
 void App::drawStatusBar(ImVec2 pos, ImVec2 size) {
-  beginPanel("##status", pos, size, col::bg1);
+  beginPanel("##status", pos, size, col::bg0);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   dl->AddLine(pos, ImVec2(pos.x + size.x, pos.y), col::line);
-  const float fs = px(12);
+  const float fs = px(13);
   const float ty = pos.y + (size.y - fs) * 0.5f;
   char buf[160];
   float x = pos.x + px(14);
@@ -108,7 +76,7 @@ void App::drawToasts() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(8));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(24, 24, 24, 250));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(40, 40, 40, 250));
     ImGui::PushStyleColor(ImGuiCol_Border, col::bg4);
     ImGui::Begin(id, nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
@@ -137,6 +105,11 @@ void App::drawModals() {
     newCollectionOpen_ = false;
   }
   if (renameCollection_ && !ImGui::IsPopupOpen("Rename Collection")) ImGui::OpenPopup("Rename Collection");
+  if (newSetOpen_) {
+    ImGui::OpenPopup("New Set");
+    newSetOpen_ = false;
+  }
+  if (renameSet_ && !ImGui::IsPopupOpen("Rename Set")) ImGui::OpenPopup("Rename Set");
   if (!confirmDelete_.empty() && !ImGui::IsPopupOpen("Delete Files")) ImGui::OpenPopup("Delete Files");
 
   const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
@@ -145,7 +118,7 @@ void App::drawModals() {
     ImGui::SetNextWindowSize(ImVec2(px(380), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(18), px(16)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(8));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(18, 18, 18, 255));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(36, 36, 36, 255));
     const bool open = ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize);
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
@@ -216,6 +189,63 @@ void App::drawModals() {
     ImGui::EndPopup();
   }
 
+  // A set from the selected models. Made while a collection is shown: it
+  // can go into that collection in their place.
+  if (modal("New Set")) {
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) nameBuf_[0] = 0;
+    const bool enter = nameField(appearing);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
+    ImGui::Text("%zu selected model(s) go into it", newSetAssets_.size());
+    ImGui::PopStyleColor();
+    std::string collectionName;
+    for (const Collection& c : lib_.collections()) {
+      if (c.id == newSetCollection_) collectionName = c.name;
+    }
+    if (!collectionName.empty()) {
+      ImGui::Spacing();
+      const std::string label = "Put it in \"" + collectionName + "\" in place of these models";
+      ImGui::Checkbox(label.c_str(), &newSetIntoCollection_);
+    }
+    const int r = buttons("Create", true);
+    if ((r > 0 || enter) && nameBuf_[0]) {
+      const int64_t id = lib_.createSet(nameBuf_);
+      lib_.addToSet(id, newSetAssets_);
+      if (!collectionName.empty() && newSetIntoCollection_) {
+        lib_.addSetToCollection(newSetCollection_, id);
+        lib_.removeFromCollection(newSetCollection_, newSetAssets_);  // (they're in the set now)
+      }
+      toast("Set \"" + std::string(nameBuf_) + "\" made of " + std::to_string(newSetAssets_.size()) +
+            (newSetAssets_.size() == 1 ? " model" : " models"));
+      newSetAssets_.clear();
+      clearSelection();
+      ImGui::CloseCurrentPopup();
+    } else if (r < 0) {
+      newSetAssets_.clear();
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
+  if (modal("Rename Set")) {
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) {
+      nameBuf_[0] = 0;
+      if (const ModelSet* s = lib_.findSet(renameSet_)) std::snprintf(nameBuf_, sizeof nameBuf_, "%s", s->name.c_str());
+    }
+    const bool enter = nameField(appearing);
+    const int r = buttons("Rename", true);
+    if ((r > 0 || enter) && nameBuf_[0]) {
+      lib_.renameSet(renameSet_, nameBuf_);
+      renameSet_ = 0;
+      ImGui::CloseCurrentPopup();
+    } else if (r < 0) {
+      renameSet_ = 0;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
   if (modal("Delete Files")) {
     ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX());
     if (confirmDelete_.size() == 1) {
@@ -241,45 +271,66 @@ void App::drawModals() {
   }
 }
 
-void App::drawSettings() {
-  if (!settingsOpen_) return;
-  const ImGuiIO& io = ImGui::GetIO();
-  const ImVec2 size(std::min(px(640), io.DisplaySize.x - px(40)), std::min(px(600), io.DisplaySize.y - px(80)));
-  // The rest of the window dimmed; a click there closes.
-  ImGui::SetNextWindowPos(ImVec2(0, 0));
-  ImGui::SetNextWindowSize(io.DisplaySize);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 150));
-  ImGui::Begin("##settingsDim", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                   ImGuiWindowFlags_NoNav);
-  ImGui::PopStyleColor();
-  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-  ImGui::InvisibleButton("##dimClick", io.DisplaySize);
-  if (ImGui::IsItemClicked()) settingsOpen_ = false;
-  ImGui::End();
+// The Settings tab: a page of its own (not a window over the library): a
+// menu of the sections at the left, the sections at the right, one under
+// another; a section picked in the menu is scrolled to, and the menu marks
+// the one being read.
+namespace {
+const char* const kSettingsSections[] = {"Account", "Watched Folders", "Import", "Thumbnails & Cache",
+                                          "Shortcuts", "Windows", "Later", "About"};
+constexpr int kSettingsSectionCount = static_cast<int>(sizeof kSettingsSections / sizeof kSettingsSections[0]);
+}  // namespace
 
-  ImGui::SetNextWindowPos(ImVec2((io.DisplaySize.x - size.x) * 0.5f, (io.DisplaySize.y - size.y) * 0.5f));
-  ImGui::SetNextWindowSize(size);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(10));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(16, 16, 16, 255));
-  ImGui::PushStyleColor(ImGuiCol_Border, col::bg4);
-  ImGui::Begin("##settings", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-  ImGui::PopStyleColor(2);
-  ImGui::PopStyleVar(3);
-  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-  const ImVec2 wp = ImGui::GetWindowPos();
-  ImGui::PushFont(nullptr, px(17));
+void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
+  beginPanel("##settingsPage", pos, size, col::bg0);
+  ImDrawList* pageDl = ImGui::GetWindowDrawList();
+
+  // --- the menu ---
+  const float menuW = px(220);
+  pageDl->AddLine(ImVec2(pos.x + menuW - 1, pos.y), ImVec2(pos.x + menuW - 1, pos.y + size.y), col::line);
+  ImGui::SetCursorScreenPos(ImVec2(pos.x + px(18), pos.y + px(22)));
+  ImGui::PushFont(nullptr, px(20));
   ImGui::TextUnformatted("Settings");
   ImGui::PopFont();
-  ImGui::SetCursorScreenPos(ImVec2(wp.x + size.x - px(22) - px(26), wp.y + px(14)));
-  if (iconButton("##closeSettings", Icon::Close, px(26), false, "Close  (Esc)") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    settingsOpen_ = false;
+  {
+    float y = pos.y + px(66);
+    const float w = menuW - px(20), h = px(32);
+    for (int i = 0; i < kSettingsSectionCount; ++i) {
+      const ImVec2 p(pos.x + px(10), y), e(p.x + w, y + h);
+      ImGui::SetCursorScreenPos(p);
+      ImGui::PushID(i);
+      if (ImGui::InvisibleButton("##settingsNav", ImVec2(w, h))) settingsJump_ = i;
+      const bool hov = ImGui::IsItemHovered();
+      ImGui::PopID();
+      const bool on = i == settingsCurrent_;
+      if (on) {
+        pageDl->AddRectFilled(p, e, col::bg3, px(6));
+        pageDl->AddRectFilled(ImVec2(p.x, p.y + px(8)), ImVec2(p.x + px(2.5f), e.y - px(8)), col::accent, px(2));
+      } else if (hov) {
+        pageDl->AddRectFilled(p, e, IM_COL32(30, 30, 30, 255), px(6));
+      }
+      pageDl->AddText(fonts.sans, textSize(), ImVec2(p.x + px(14), p.y + (h - textSize()) * 0.5f),
+                      on || hov ? col::text : col::text2, kSettingsSections[i]);
+      y += h + px(2);
+    }
   }
-  ImGui::SetCursorScreenPos(ImVec2(wp.x + px(22), wp.y + px(52)));
-  ImGui::BeginChild("##settingsBody", ImVec2(0, 0), 0);
+
+  // --- the sections: a column of readable width next to the menu, the
+  // whole area scrolled as one ---
+  const float bodyX = pos.x + menuW;
+  const float bodyW = size.x - menuW;
+  const float colW = std::max(px(200), std::min(bodyW - px(80), px(720)));
+  ImGui::SetCursorScreenPos(ImVec2(bodyX, pos.y));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(40), px(14)));
+  ImGui::BeginChild("##settingsBody", ImVec2(bodyW, size.y), ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::PopStyleVar();
+  const float colTop = ImGui::GetCursorPosY();  // (the column's top, in the scrolled area)
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::BeginChild("##settingsColumn", ImVec2(colW, 0), ImGuiChildFlags_AutoResizeY,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);  // (the wheel scrolls the page)
+  ImGui::PopStyleVar();
+  float sectionY[kSettingsSectionCount] = {};
+  int sectionAt = 0;
 
   auto label = [](const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
@@ -288,6 +339,7 @@ void App::drawSettings() {
   };
   auto gapAndHeader = [&](const char* title) {
     ImGui::Dummy(ImVec2(0, px(10)));
+    if (sectionAt < kSettingsSectionCount) sectionY[sectionAt++] = ImGui::GetCursorPosY();
     sectionHeader(title);
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0, px(4)));
@@ -349,6 +401,34 @@ void App::drawSettings() {
   }
   ImGui::SameLine();
   if (button("Rescan All", false, 0, Icon::Refresh, true)) scanAll();
+  // Folders kept out (right-click a subfolder in the sidebar > Exclude).
+  if (!lib_.excludedFolders().empty()) {
+    ImGui::Dummy(ImVec2(0, px(8)));
+    label("Excluded folders: not in the library, and scans skip them.");
+    ImGui::Dummy(ImVec2(0, px(2)));
+    std::string include;
+    for (const std::string& path : lib_.excludedFolders()) {
+      ImGui::PushID(path.c_str());
+      const ImVec2 p = ImGui::GetCursorScreenPos();
+      const float w = ImGui::GetContentRegionAvail().x;
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      dl->AddRect(p, ImVec2(p.x + w, p.y + px(36)), col::line, px(6));
+      drawIcon(dl, Icon::Folder, ImVec2(p.x + px(18), p.y + px(18)), px(14), col::text3);
+      textClipped(dl, fonts.sans, textSize(), ImVec2(p.x + px(34), p.y + px(10)), col::text2, path.c_str(), w - px(34) - px(150));
+      ImGui::SetCursorScreenPos(ImVec2(p.x + w - px(128), p.y + px(3)));
+      if (button("Include again", false, px(124))) include = path;
+      ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + px(40)));
+      ImGui::Dummy(ImVec2(0, 0));
+      ImGui::PopID();
+    }
+    if (!include.empty()) {
+      lib_.includeFolder(include);
+      for (const WatchedFolder& f : lib_.folders()) {
+        if (pathInside(include, f.path)) scanFolder(f.id);  // (its models come back)
+      }
+      toast("Included again: " + include);
+    }
+  }
 
   gapAndHeader("IMPORT");
   if (ImGui::Checkbox("Copy imported files into the library folder", &copyOnImport_)) uiStateDirtyAt_ = ImGui::GetTime();
@@ -399,7 +479,8 @@ void App::drawSettings() {
       {"F11 / Esc", "3D view over the whole window / back"},
       {"Left / Right", "File tab: previous / next model in the folder"},
       {"Ctrl+Tab / Ctrl+W", "Next tab / close the file tab (Ctrl+1: Library)"},
-      {"Ctrl+[ / Ctrl+]", "Hide / show the sidebar / the inspector"},
+      {"Ctrl+[", "Hide / show the sidebar"},
+      {"Ctrl+]", "Preview at the library's right (split) / off"},
       {"Viewer: LMB / RMB / wheel", "Orbit / pan / zoom; double-click frames"},
   };
   if (ImGui::BeginTable("##keys", 2, ImGuiTableFlags_SizingStretchProp)) {
@@ -451,6 +532,24 @@ void App::drawSettings() {
   gapAndHeader("ABOUT");
   label(("Creative Cell " + std::string(kAppVersion) + "  -  C++ / OpenGL / Dear ImGui / SQLite").c_str());
   ImGui::Dummy(ImVec2(0, px(10)));
+  ImGui::EndChild();  // the column
+  // Room under the last section, so it can be scrolled to the top too.
+  ImGui::Dummy(ImVec2(0, std::max(px(10), size.y - px(160))));
+
+  // A section picked in the menu: scrolled to. The menu marks the last
+  // section whose header is at or above the top of the view. (Positions
+  // are the column's own: offset by where the column starts.)
+  if (settingsJump_ >= 0 && settingsJump_ < sectionAt) {
+    ImGui::SetScrollY(std::max(0.0f, colTop + sectionY[settingsJump_] - px(14)));
+    settingsCurrent_ = settingsJump_;
+    settingsJump_ = -1;
+  } else {
+    const float top = ImGui::GetScrollY() + px(40);
+    settingsCurrent_ = 0;
+    for (int i = 0; i < sectionAt; ++i) {
+      if (colTop + sectionY[i] <= top) settingsCurrent_ = i;
+    }
+  }
   ImGui::EndChild();
-  ImGui::End();
+  endPanel();
 }

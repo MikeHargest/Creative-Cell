@@ -66,6 +66,14 @@ struct RenderMesh {
 // `smoothAngleDeg`, a clean break above it.
 RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg = 40.0f);
 
+// Several models laid out together, as if on a table: each stands on the
+// floor (its lowest point at y = 0), left to right with a gap, in rows that
+// come forward (+z) once a row is as wide as the whole is meant to be (about
+// square, a little wider than deep); the whole centered on the origin. Sizes
+// stay true. Each model becomes one part, named `names[i]`. `meshes` is
+// emptied as it goes (their memory moves into the result).
+RenderMesh layoutOnTable(std::vector<RenderMesh>& meshes, const std::vector<std::string>& names);
+
 // What the library keeps about a file (from the loaded model).
 struct ModelStats {
   int64_t triangles = 0, vertices = 0;

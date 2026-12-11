@@ -2,21 +2,25 @@
 
 #include <imgui.h>
 
+#include <string>
+
 // The look: monochrome — near-black surfaces in a few steps, grey text,
 // white only for what's selected or pressed. Sizes are in pixels at 100 %
 // and scaled by the screen's scale (ui::s()).
 namespace ui {
 
 namespace col {
-constexpr ImU32 bg0 = IM_COL32(10, 10, 10, 255);     // window, grid area
-constexpr ImU32 bg1 = IM_COL32(15, 15, 15, 255);     // side panels, bars
-constexpr ImU32 bg2 = IM_COL32(22, 22, 22, 255);     // tiles, fields, cards
-constexpr ImU32 bg3 = IM_COL32(30, 30, 30, 255);     // hover
-constexpr ImU32 bg4 = IM_COL32(40, 40, 40, 255);     // pressed, strong border
-constexpr ImU32 line = IM_COL32(32, 32, 32, 255);    // separators, outlines
+constexpr ImU32 bg0 = IM_COL32(24, 24, 24, 255);     // window, panels, grid area
+constexpr ImU32 tabStrip = IM_COL32(38, 38, 38, 255);  // the tab strip: lighter than the page under it
+constexpr ImU32 tabLine = IM_COL32(58, 58, 58, 255);   // the strip's bottom edge and the active tab's outline
+constexpr ImU32 bg1 =IM_COL32(15, 15, 15, 255);     // side panels, bars
+constexpr ImU32 bg2 = IM_COL32(31, 31, 31, 255);     // tiles, fields, cards
+constexpr ImU32 bg3 = IM_COL32(33, 33, 33, 255);     // hover
+constexpr ImU32 bg4 = IM_COL32(43, 43, 43, 255);     // pressed, strong border
+constexpr ImU32 line = IM_COL32(37, 37, 37, 255);    // separators, outlines
 constexpr ImU32 text = IM_COL32(232, 232, 232, 255);
-constexpr ImU32 text2 = IM_COL32(176, 176, 176, 255);  // secondary
-constexpr ImU32 text3 = IM_COL32(124, 124, 124, 255);  // hints, disabled
+constexpr ImU32 text2 = IM_COL32(224, 224, 224, 255);  // secondary
+constexpr ImU32 text3 = IM_COL32(192, 192, 192, 255);  // hints, disabled
 constexpr ImU32 accent = IM_COL32(250, 250, 250, 255);  // selection
 constexpr ImU32 warn = IM_COL32(200, 200, 200, 255);    // (still grey: a sign, not a color)
 }  // namespace col
@@ -36,6 +40,7 @@ void loadFonts();
 void applyStyle();
 
 // Sizes of the fonts in use (scaled).
+std::string assetFile(const char* relative);  // a file of assets/
 float textSize();   // body
 float smallSize();  // labels, meta
 float monoSize();   // numbers

@@ -101,9 +101,12 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
   window_ = window;
   opts_ = opts;
   std::string error;
-  if (!lib_.open(dataDir() / L"library.db", error)) {
-    MessageBoxW(nullptr, toWide("Couldn't open the library:\n" + error).c_str(), L"Creative Cell", MB_ICONERROR);
-    return false;
+  if (!openLibraryFile(error)) {
+    // Runs anyway, on an empty library in memory (nothing is written to the
+    // real file); the Library tab explains, and files opened from Explorer
+    // still work.
+    libraryUnavailable_ = true;
+    libraryError_ = error;
   }
   if (!renderer_.init()) return false;
   jobs_ = std::make_unique<Jobs>();
@@ -118,9 +121,65 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
     }
   };
 
+  applyLibrarySettings();
+
+  if (libraryUnavailable_) {
+    toast("The library couldn't be opened: it isn't shown. See the Library tab.");
+  }
+  if (!opts_.openPaths.empty()) {
+    // Opened from Explorer: the files in tabs; the library isn't scanned
+    // until its tab is shown.
+    openTabs(opts_.openPaths);
+    return true;
+  }
+  if (libraryUnavailable_) return true;
+  libraryStarted_ = true;
+  scanAll();
+  if (!opts_.importPaths.empty()) importPaths(opts_.importPaths);
+  if (opts_.settings) openSettings();
+  return true;
+}
+
+// Opens library.db. When it can't be (the disk is full, the file is locked),
+// `error` says why, in words, and an empty library in memory is opened
+// instead so the rest of the app has something to stand on.
+bool App::openLibraryFile(std::string& error) {
+  std::string raw;
+  if (lib_.open(dataDir() / L"library.db", raw)) return true;
+  error = raw;
+  ULARGE_INTEGER freeBytes = {};
+  if (GetDiskFreeSpaceExW(dataDir().c_str(), &freeBytes, nullptr, nullptr) && freeBytes.QuadPart < (64ull << 20)) {
+    error = "The disk is full (" + formatBytes(static_cast<int64_t>(freeBytes.QuadPart)) +
+            " free), so the library can't be opened. Free some space, then press Retry.\n(" + raw + ")";
+  } else {
+    error = "The library file couldn't be opened: " + raw +
+            "\nIt may be locked by another program or damaged. Nothing was changed in it.";
+  }
+  std::string ignored;
+  lib_.open(":memory:", ignored);
+  return false;
+}
+
+void App::retryLibrary() {
+  std::string error;
+  if (openLibraryFile(error)) {
+    libraryUnavailable_ = false;
+    libraryError_.clear();
+    applyLibrarySettings();
+    libraryStarted_ = true;
+    scanAll();
+    toast("The library is open");
+  } else {
+    libraryError_ = error;
+    toast("Still can't open the library");
+  }
+}
+
+void App::applyLibrarySettings() {
   sidebarW_ = lib_.settingFloat("ui.sidebarW", sidebarW_);
   sidebarOpen_ = lib_.settingInt("ui.sidebarOpen", 1) != 0;
   inspectorOpen_ = lib_.settingInt("ui.inspectorOpen", 1) != 0;
+  previewDocked_ = lib_.settingInt("ui.previewDocked", 0) != 0;  // (a tab of its own unless docked)
   inspectorW_ = lib_.settingFloat("ui.inspectorW", inspectorW_);
   viewerFrac_ = lib_.settingFloat("ui.viewerFrac", viewerFrac_);
   infoFolded_ = lib_.settingInt("ui.infoFolded", 0);
@@ -136,24 +195,16 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
   libraryDir_ = lib_.setting("import.dir", defaultLibraryDir());
   viewer_.camera.resetToIsometricView();
   viewer_.camera.update(10.0f);
-
-  if (!opts_.openPaths.empty()) {
-    // Opened from Explorer: the files in tabs; the library isn't scanned
-    // until its tab is shown.
-    openTabs(opts_.openPaths);
-    return true;
-  }
-  libraryStarted_ = true;
-  scanAll();
-  if (!opts_.importPaths.empty()) importPaths(opts_.importPaths);
-  return true;
 }
 
 void App::shutdown() {
   saveUiState();
   saveWindowPlace();
   stopping_ = true;  // (a big file still loading gives up)
-  jobs_.reset();  // workers stop first: their results point into the app
+  // Workers stop first (their results point into the app), while `jobs_`
+  // still points at the Jobs: a job that ends now still calls jobs_->post().
+  if (jobs_) jobs_->stop();
+  jobs_.reset();
   viewer_.mesh.release();
   viewer_.target.release();
   thumbs_.reset();
@@ -165,6 +216,7 @@ void App::saveUiState() {
   lib_.setSetting("ui.sidebarW", std::to_string(sidebarW_));
   lib_.setSetting("ui.sidebarOpen", sidebarOpen_ ? "1" : "0");
   lib_.setSetting("ui.inspectorOpen", inspectorOpen_ ? "1" : "0");
+  lib_.setSetting("ui.previewDocked", previewDocked_ ? "1" : "0");
   lib_.setSetting("ui.inspectorW", std::to_string(inspectorW_));
   lib_.setSetting("ui.viewerFrac", std::to_string(viewerFrac_));
   lib_.setSetting("ui.infoFolded", std::to_string(infoFolded_));
@@ -217,6 +269,10 @@ void App::restoreWindowPlace() {
 // --- import and scanning ---
 
 void App::importPaths(const std::vector<std::string>& paths) {
+  if (libraryUnavailable_) {
+    toast("The library isn't open, so nothing can be added to it");
+    return;
+  }
   std::vector<std::string> folders, files;
   int skipped = 0;
   for (const std::string& raw : paths) {
@@ -308,8 +364,9 @@ void App::scanFolder(int64_t folderId) {
   if (!f) return;
   ++scansInFlight_;
   const std::string path = f->path;
-  jobs_->run([this, folderId, path] {
-    std::vector<FileEntry> files = ::scanFolder(path);
+  const std::vector<std::string> skip = lib_.excludedFolders();
+  jobs_->run([this, folderId, path, skip] {
+    std::vector<FileEntry> files = ::scanFolder(path, nullptr, &skip);
     jobs_->post([this, folderId, files = std::move(files)] {
       --scansInFlight_;
       lib_.syncFolder(folderId, files);
@@ -344,6 +401,95 @@ void App::scanAll() {
   });
 }
 
+// --- missing files ---
+
+void App::findMissing(int64_t id) {
+  const Asset* a = lib_.find(id);
+  if (!a || !a->missing || finding_.count(id)) return;
+  const std::string name = lower(pathU8(u8(a->path).filename()));
+  // 1. The library knows the file at another place already (a scan found it
+  // there): the same name and size.
+  std::string known;
+  for (const Asset& b : lib_.assets()) {
+    if (b.id == id || b.missing || b.size != a->size || lower(pathU8(u8(b.path).filename())) != name) continue;
+    known = b.path;
+    if (b.mtime == a->mtime) break;
+  }
+  FileEntry e;
+  if (!known.empty() && statFile(known, e)) {
+    relinkMissing(id, e);
+    return;
+  }
+  // 2. Its watched folder, looked through in the background: the same name
+  // and size, else the only file of that name.
+  const WatchedFolder* f = lib_.folder(a->folderId);
+  if (!f) {
+    pickMissingFile(id);
+    return;
+  }
+  finding_.insert(id);
+  toast("Looking for " + a->name + "...");
+  const std::string root = f->path;
+  const int64_t size = a->size;
+  const std::vector<std::string> skip = lib_.excludedFolders();
+  jobs_->run([this, id, root, name, size, skip] {
+    const std::vector<FileEntry> files = ::scanFolder(root, nullptr, &skip);
+    std::vector<FileEntry> sameName;
+    for (const FileEntry& fe : files) {
+      if (lower(pathU8(u8(fe.path).filename())) == name) sameName.push_back(fe);
+    }
+    FileEntry found;
+    bool ok = false;
+    for (const FileEntry& fe : sameName) {
+      if (fe.size == size) {
+        found = fe;
+        ok = true;
+        break;
+      }
+    }
+    if (!ok && sameName.size() == 1) {
+      found = sameName[0];
+      ok = true;
+    }
+    jobs_->post([this, id, ok, found] {
+      finding_.erase(id);
+      const Asset* a = lib_.find(id);
+      if (!a || !a->missing) return;
+      if (ok) {
+        relinkMissing(id, found);
+      } else {
+        toast("Couldn't find " + a->name + ": pick the file");
+        pickMissingFile(id);
+      }
+    });
+  });
+}
+
+void App::pickMissingFile(int64_t id) {
+  if (!lib_.find(id)) return;
+  const std::vector<std::string> files = openModelFilesDialog(window_);
+  if (files.empty()) return;
+  FileEntry e;
+  if (!statFile(normalizePath(files.front()), e)) {
+    toast("Couldn't read that file");
+    return;
+  }
+  relinkMissing(id, e);
+}
+
+void App::relinkMissing(int64_t id, const FileEntry& file) {
+  if (!lib_.find(id)) return;
+  const int64_t now = lib_.relink(id, file);
+  if (!now) return;
+  if (now != id) {
+    // Merged into the entry the scan made for the file's new place.
+    thumbs_->forget(id);
+    if (selection_.erase(id)) selection_.insert(now);
+    if (focused_ == id) focused_ = now;
+  }
+  toast("Found: " + file.path);
+}
+
 void App::pumpAnalysis() {
   // A few files at a time, and only so many bytes of them: a big FBX takes
   // several times its size in memory while it loads. One always goes,
@@ -362,11 +508,16 @@ void App::pumpAnalysis() {
       Model model;
       std::string error;
       auto mesh = std::make_shared<RenderMesh>();
-      const bool ok = loadModel(path, model, error, [this] { return stopping_.load(); });
+      bool ok = loadModel(path, model, error, [this] { return stopping_.load(); });
       ModelStats stats;
       if (ok) {
-        *mesh = buildRenderMesh(model);
-        stats = modelStats(model, *mesh);
+        try {
+          *mesh = buildRenderMesh(model);
+          stats = modelStats(model, *mesh);
+        } catch (const std::bad_alloc&) {
+          ok = false;
+          error = "Not enough memory to open this file.";
+        }
       }
       jobs_->post([this, id, mtime, ok, error, stats, mesh] {
         analyzing_.erase(id);
@@ -411,8 +562,9 @@ void App::renderPendingThumbnails() {
 }
 
 void App::loadViewer(int64_t id) {
-  if (id == viewer_.assetId) return;
+  if (id == viewer_.assetId && viewer_.setId == 0) return;
   viewer_.assetId = id;
+  viewer_.setId = 0;
   ++viewer_.token;
   viewer_.mesh.release();
   viewer_.error.clear();
@@ -429,7 +581,93 @@ void App::loadViewer(int64_t id) {
   startViewerLoad(a->path, id, a->mtime);
 }
 
+void App::loadSetViewer(int64_t setId) {
+  if (viewer_.setId == setId && viewer_.assetId == 0) return;
+  viewer_.assetId = 0;
+  viewer_.setId = setId;
+  ++viewer_.token;
+  viewer_.mesh.release();
+  viewer_.error.clear();
+  viewer_.hoverPart = viewer_.soloPart = -1;
+  viewer_.loading = false;
+  viewer_.statsValid = false;
+  const ModelSet* s = lib_.findSet(setId);
+  if (!s) return;
+  std::vector<std::string> paths, names;
+  for (int64_t id : lib_.setMembers(setId)) {
+    const Asset* a = lib_.find(id);
+    if (!a || a->missing) continue;
+    paths.push_back(a->path);
+    names.push_back(a->name);
+  }
+  if (paths.empty()) {
+    viewer_.error = "This set has no models to show.";
+    return;
+  }
+  viewer_.path.clear();
+  viewer_.loading = true;
+  viewer_.loadStarted = glfwGetTime();
+  const uint64_t token = viewer_.token;
+  // Each model loaded in turn (one in memory as a Model at a time), then all
+  // laid out on the table as one mesh.
+  jobs_->run(
+      [this, token, paths, names] {
+        auto mesh = std::make_shared<RenderMesh>();
+        ModelStats total;
+        bool metric = true;
+        int shown = 0, failed = 0;
+        std::string error;
+        try {
+          std::vector<RenderMesh> meshes;
+          std::vector<std::string> shownNames;
+          for (size_t i = 0; i < paths.size(); ++i) {
+            if (stopping_ || viewer_.token != token) return;
+            Model model;
+            std::string err;
+            if (!loadModel(paths[i], model, err, [this, token] { return stopping_ || viewer_.token != token; })) {
+              ++failed;
+              continue;
+            }
+            meshes.push_back(buildRenderMesh(model));
+            const ModelStats st = modelStats(model, meshes.back());
+            total.triangles += st.triangles;
+            total.vertices += st.vertices;
+            total.materials += st.materials;
+            metric &= st.metric;
+            shownNames.push_back(names[i]);
+            ++shown;
+          }
+          *mesh = layoutOnTable(meshes, shownNames);
+        } catch (const std::bad_alloc&) {
+          *mesh = RenderMesh();
+          error = "Not enough memory to show the whole set.";
+        }
+        total.parts = shown;
+        total.size = mesh->max - mesh->min;
+        total.metric = metric && shown > 0;
+        if (error.empty() && shown == 0) error = "None of the set's models could be read.";
+        jobs_->post([this, token, mesh, total, error, failed] {
+          if (token != viewer_.token) return;
+          viewer_.loading = false;
+          if (!error.empty()) {
+            viewer_.error = error;
+            return;
+          }
+          uploadMesh(*mesh, viewer_.mesh);
+          viewer_.stats = total;
+          viewer_.statsValid = true;
+          frameViewer();
+          viewer_.floorY = viewer_.mesh.min.y;
+          viewer_.gridStep = niceGridStep(std::max(viewer_.mesh.radius(), 1e-4f));
+          if (failed) toast(std::to_string(failed) + (failed == 1 ? " model of the set" : " models of the set") +
+                            " couldn't be read");
+        });
+      },
+      true);
+}
+
 void App::openInViewer(const std::string& path) {
+  viewer_.setId = 0;
   viewer_.assetId = -1;  // (a file outside the library)
   ++viewer_.token;
   viewer_.mesh.release();
@@ -466,11 +704,16 @@ void App::startViewerLoad(const std::string& path, int64_t id, int64_t mtime) {
         std::string error;
         auto mesh = std::make_shared<RenderMesh>();
         // Another model picked meanwhile: this one gives up halfway.
-        const bool ok = loadModel(path, model, error, [this, token] { return stopping_ || viewer_.token != token; });
+        bool ok = loadModel(path, model, error, [this, token] { return stopping_ || viewer_.token != token; });
         ModelStats stats;
         if (ok) {
-          *mesh = buildRenderMesh(model);
-          stats = modelStats(model, *mesh);
+          try {
+            *mesh = buildRenderMesh(model);
+            stats = modelStats(model, *mesh);
+          } catch (const std::bad_alloc&) {
+            ok = false;
+            error = "Not enough memory to open this file.";
+          }
         }
         jobs_->post([this, token, id, mtime, ok, error, stats, mesh] {
           if (token != viewer_.token) return;
@@ -564,6 +807,8 @@ bool App::inSource(const Asset& a, const Source& s) const {
       return a.folderId == s.id && (s.sub.empty() || pathInside(a.path, s.sub));
     case SourceKind::Collection:
       return lib_.inCollection(s.id, a.id);
+    case SourceKind::Set:
+      return lib_.inSet(s.id, a.id);
   }
   return false;
 }
@@ -589,6 +834,11 @@ void App::refreshVisible() {
     if (source_.kind == SourceKind::Collection) {
       const auto& cs = lib_.collections();
       if (std::none_of(cs.begin(), cs.end(), [&](const Collection& c) { return c.id == source_.id; })) source_ = Source();
+    }
+    if (source_.kind == SourceKind::Set && !lib_.findSet(source_.id)) {
+      // The set is gone: back to where it was opened from.
+      source_ = setParent_ ? Source{SourceKind::Collection, setParent_, ""} : Source();
+      setParent_ = 0;
     }
   }
   std::string sig = std::to_string(lib_.revision()) + "|" + std::to_string(static_cast<int>(source_.kind)) + "|" +
@@ -750,9 +1000,83 @@ double App::frameInterval() {
   return 0.0;
 }
 
+// A selected model; else a set: the card clicked in a collection, or the
+// set being looked into. Nothing loads while no view shows it.
+void App::syncViewerToSelection(bool shown) {
+  const int64_t showAsset = shown && isSelected(focused_) ? focused_ : 0;
+  int64_t showSet = 0;
+  if (shown && !showAsset && selection_.empty()) {
+    if (focusedSet_ && lib_.findSet(focusedSet_) && source_.kind == SourceKind::Collection) showSet = focusedSet_;
+    else if (source_.kind == SourceKind::Set) showSet = source_.id;
+  }
+  if (showSet) loadSetViewer(showSet);
+  else loadViewer(showAsset);
+}
+
+void App::setPreviewDocked(bool docked) {
+  previewDocked_ = docked;
+  viewer_.reframe = true;  // (a panel and a page differ in shape)
+  if (docked) {
+    inspectorOpen_ = true;
+    // Split in half (the line between can go anywhere after).
+    if (ImGui::GetCurrentContext()) inspectorW_ = ImGui::GetIO().DisplaySize.x * 0.5f / ui::s();
+  } else {
+    viewerMax_ = false;
+  }
+  uiStateDirtyAt_ = ImGui::GetTime();
+}
+
+// The toolbar's preview button (Ctrl+]): the preview at the library's right
+// (the window split in half), or off.
+void App::togglePreviewSplit() {
+  setPreviewDocked(!previewDocked_);
+  if (previewDocked_) activateTab(-1);
+}
+
+void App::injectTestInput() {
+  if (opts_.clicks.empty()) return;
+  const int f = frameCount_ - 40;
+  if (f < 0) return;
+  const size_t i = static_cast<size_t>(f / 30);
+  const int phase = f % 30;
+  if (i >= opts_.clicks.size()) return;
+  ImGuiIO& io = ImGui::GetIO();
+  // The position every frame of the step (it holds against the real cursor):
+  // pressed at the start point, moved to the end point over a few frames,
+  // released there (a click: the two are the same).
+  const ImVec4& s = opts_.clicks[i];
+  const float t = std::clamp((phase - 5) / 12.0f, 0.0f, 1.0f);
+  io.AddMousePosEvent(s.x + (s.z - s.x) * t, s.y + (s.w - s.y) * t);
+  if (phase == 3) io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+  if (phase == 20) io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+}
+
 void App::frame() {
   ++frameCount_;
   jobs_->drainMain(6.0);
+  if (pendingIgnore_) {
+    removeFromLibrary({pendingIgnore_});  // (files stay; the toast has Undo)
+    pendingIgnore_ = 0;
+  }
+  if (pendingFind_) {
+    const int64_t id = pendingFind_;
+    pendingFind_ = 0;
+    findMissing(id);
+  }
+  if (!pendingExclude_.empty()) {
+    const std::string path = normalizePath(pendingExclude_);
+    pendingExclude_.clear();
+    const int n = lib_.excludeFolder(path);
+    if (source_.kind == SourceKind::Folder && !source_.sub.empty() && pathInside(source_.sub, path)) source_.sub.clear();
+    toast("Excluded " + pathU8(u8(path).filename()) + ": " + std::to_string(n) + (n == 1 ? " model" : " models") +
+          " left the library (Settings > Watched Folders brings it back)");
+  }
+  if (pendingDeleteSet_) {
+    const ModelSet* s = lib_.findSet(pendingDeleteSet_);
+    if (s) toast("Set \"" + s->name + "\" deleted (its models stay)");
+    lib_.deleteSet(pendingDeleteSet_);
+    pendingDeleteSet_ = 0;
+  }
   if (!pendingOpen_.empty()) {
     std::vector<std::string> paths;
     paths.swap(pendingOpen_);
@@ -779,8 +1103,14 @@ void App::frame() {
     }
   }
   viewerOnly_ = activeTab_ >= 0;
-  const float tabH = tabs_.empty() ? 0.0f : ui::px(36);
-  if (!tabs_.empty()) drawTabBar(ImVec2(0, 0), ImVec2(ImGui::GetIO().DisplaySize.x, tabH));
+  // The tab strip is always there (the Library tab alone when no files are
+  // open), so the layout doesn't jump when the first file tab appears.
+  const float tabH = ui::px(36);
+  drawTabBar(ImVec2(0, 0), ImVec2(ImGui::GetIO().DisplaySize.x, tabH));
+  if (activeTab_ == kSettingsTab) {
+    settingsFrame(tabH);
+    return;
+  }
   if (viewerOnly_) {
     viewerModeFrame(tabH);
     return;
@@ -794,7 +1124,7 @@ void App::frame() {
   // The inspector follows the focused asset.
   const Asset* fa = lib_.find(focused_);
   if (!fa || fa->hidden) focused_ = 0;
-  loadViewer((inspectorOpen_ || viewerMax_) && isSelected(focused_) ? focused_ : 0);
+  syncViewerToSelection((previewDocked_ && inspectorOpen_) || viewerMax_);
 
   const ImGuiIO& io = ImGui::GetIO();
   const float W = io.DisplaySize.x, H = io.DisplaySize.y;
@@ -805,35 +1135,38 @@ void App::frame() {
   // A folded side panel takes no room (its button in the browser's toolbar
   // brings it back).
   const float sw = sidebarOpen_ ? std::clamp(ui::px(sidebarW_), minSide, std::max(minSide, W * 0.35f)) : 0.0f;
+  // The inspector panel: only with the preview docked (else it's the Preview tab).
+  const bool inspectorShown = previewDocked_ && inspectorOpen_;
   const float iw =
-      inspectorOpen_ ? std::clamp(ui::px(inspectorW_), ui::px(260), std::max(ui::px(260), W - sw - minCenter)) : 0.0f;
-  const float leftGap = sidebarOpen_ ? gap : 0.0f, rightGap = inspectorOpen_ ? gap : 0.0f;
+      inspectorShown ? std::clamp(ui::px(inspectorW_), ui::px(260), std::max(ui::px(260), W - sw - minCenter)) : 0.0f;
+  const float leftGap = sidebarOpen_ ? gap : 0.0f, rightGap = inspectorShown ? gap : 0.0f;
 
   if (viewerMax_) {
     // The 3D view over the whole window (its button, Esc or F11 go back).
-    ui::beginPanel("##viewerMax", ImVec2(0, topH), ImVec2(W, H - topH), ui::col::bg1);
+    ui::beginPanel("##viewerMax", ImVec2(0, topH), ImVec2(W, H - topH), ui::col::bg0);
     drawViewer(ImVec2(0, topH), ImVec2(W, H - topH));
     ui::endPanel();
   } else {
+    // The library, and with the preview docked the preview at its right (a
+    // plain line between them; the split anywhere, half by default).
     if (sidebarOpen_) drawSidebar(ImVec2(0, bodyY), ImVec2(sw, bodyH));
     drawBrowser(ImVec2(sw + leftGap, bodyY), ImVec2(W - sw - iw - leftGap - rightGap, bodyH));
-    if (inspectorOpen_) drawInspector(ImVec2(W - iw, bodyY), ImVec2(iw, bodyH));
+    if (inspectorShown) drawInspector(ImVec2(W - iw, bodyY), ImVec2(iw, bodyH));
     drawStatusBar(ImVec2(0, H - statusH), ImVec2(W, statusH));
+    float swRaw = sidebarW_, iwRaw = inspectorW_;
+    if (sidebarOpen_ && splitter("##split_side", ImVec2(sw - ui::px(2), bodyY), ImVec2(ui::px(5), bodyH), true, swRaw,
+                                 1.0f / ui::s(), 180.0f, 520.0f)) {
+      sidebarW_ = swRaw;
+      uiStateDirtyAt_ = ImGui::GetTime();
+    }
+    const float iwMax = std::max(260.0f, (W - sw - minCenter) / ui::s());
+    if (inspectorShown && splitter("##split_insp", ImVec2(W - iw - ui::px(3), bodyY), ImVec2(ui::px(5), bodyH), true, iwRaw,
+                                   -1.0f / ui::s(), 260.0f, iwMax)) {
+      inspectorW_ = iwRaw;
+      uiStateDirtyAt_ = ImGui::GetTime();
+    }
   }
 
-  float swRaw = sidebarW_, iwRaw = inspectorW_;
-  if (!viewerMax_ && sidebarOpen_ && splitter("##split_side", ImVec2(sw - ui::px(2), bodyY), ImVec2(ui::px(5), bodyH), true, swRaw,
-                               1.0f / ui::s(), 180.0f, 520.0f)) {
-    sidebarW_ = swRaw;
-    uiStateDirtyAt_ = ImGui::GetTime();
-  }
-  if (!viewerMax_ && inspectorOpen_ && splitter("##split_insp", ImVec2(W - iw - ui::px(3), bodyY), ImVec2(ui::px(5), bodyH), true,
-                                 iwRaw, -1.0f / ui::s(), 260.0f, 900.0f)) {
-    inspectorW_ = iwRaw;
-    uiStateDirtyAt_ = ImGui::GetTime();
-  }
-
-  drawSettings();
   drawModals();
   drawToasts();
   handleShortcuts();
@@ -901,28 +1234,31 @@ void App::handleShortcuts() {
   const ImGuiIO& io = ImGui::GetIO();
   const bool typing = io.WantTextInput;
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F)) focusSearch_ = true;
-  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Comma)) settingsOpen_ = !settingsOpen_;
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Comma)) toggleSettings();
   tabShortcuts();
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_LeftBracket)) {
     sidebarOpen_ = !sidebarOpen_;
     uiStateDirtyAt_ = ImGui::GetTime();
   }
-  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_RightBracket)) {
-    inspectorOpen_ = !inspectorOpen_;
-    uiStateDirtyAt_ = ImGui::GetTime();
-  }
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_RightBracket)) togglePreviewSplit();
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_I)) {
     std::vector<std::string> files = openModelFilesDialog(window_);
     if (!files.empty()) importPaths(files);
   }
-  if (typing || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || settingsOpen_) return;
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_G) && !selection_.empty()) newSetFrom(selectedIds());
+  if (typing || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)) selectAll();
   if (ImGui::IsKeyPressed(ImGuiKey_F11, false) && (viewerMax_ || viewer_.mesh.valid())) viewerMax_ = !viewerMax_;
   if (viewerMax_ && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
     viewerMax_ = false;
   } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-    if (search_[0]) search_[0] = 0;
-    else clearSelection();
+    if (search_[0]) {
+      search_[0] = 0;
+    } else if (!selection_.empty() || source_.kind != SourceKind::Set || !setParent_) {
+      clearSelection();
+    } else {
+      source_ = Source{SourceKind::Collection, setParent_, ""};  // out of the set, back to its collection
+    }
   }
   const std::vector<int64_t> sel = selectedIds();
   if (ImGui::IsKeyChordPressed(ImGuiKey_Delete) && !sel.empty()) removeFromLibrary(sel);

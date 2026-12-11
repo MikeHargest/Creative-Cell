@@ -23,7 +23,7 @@ void statCard(const char* label, const std::string& value, float width) {
   const float h = px(52);
   ImGui::Dummy(ImVec2(width, h));
   dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), col::bg2, px(6));
-  dl->AddText(fonts.sans, px(11.5f), ImVec2(p.x + px(10), p.y + px(8)), col::text3, label);
+  dl->AddText(fonts.sans, px(12.5f), ImVec2(p.x + px(10), p.y + px(8)), col::text3, label);
   textClipped(dl, fonts.mono, px(14), ImVec2(p.x + px(10), p.y + px(26)), col::text, value.c_str(), width - px(20));
 }
 
@@ -35,7 +35,7 @@ void dimText(const char* text) {
 }  // namespace
 
 void App::drawInspector(ImVec2 pos, ImVec2 size) {
-  beginPanel("##inspector", pos, size, col::bg1);
+  beginPanel("##inspector", pos, size, col::bg0);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   dl->AddLine(pos, ImVec2(pos.x, pos.y + size.y), col::line);
   const float minViewer = px(180), minInfo = px(160);
@@ -55,7 +55,7 @@ void App::drawInspector(ImVec2 pos, ImVec2 size) {
     const bool hov = ImGui::IsItemHovered();
     if (hov) dl->AddRectFilled(b0, ImVec2(b0.x + bs.x, b0.y + bs.y), col::bg3, px(6));
     drawIcon(dl, infoHidden_ ? Icon::ChevronUp : Icon::ChevronDown, ImVec2(b0.x + bs.x * 0.5f, b0.y + bs.y * 0.5f),
-             px(11), hov ? col::text : col::text2);
+             px(12), hov ? col::text : col::text2);
     if (hov) tooltip(infoHidden_ ? "Show the details" : "Hide the details");
   }
   if (infoHidden_) {
@@ -64,25 +64,7 @@ void App::drawInspector(ImVec2 pos, ImVec2 size) {
   }
 
   // Info below, scrolling.
-  ImGui::SetCursorScreenPos(ImVec2(pos.x + 1, pos.y + viewerH));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(16), px(14)));
-  ImGui::BeginChild("##info", ImVec2(size.x - 1, size.y - viewerH), ImGuiChildFlags_AlwaysUseWindowPadding);
-  ImGui::PopStyleVar();
-  const std::vector<int64_t> sel = selectedIds();
-  const Asset* a = lib_.find(focused_);
-  if (sel.size() > 1) {
-    drawMultiInfo(sel);
-  } else if (a && isSelected(a->id)) {
-    drawAssetInfo(*a);
-  } else {
-    const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const char* t = "Select a model to see it here";
-    const ImVec2 ts = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, t);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddText(fonts.sans, textSize(),
-                                        ImVec2(p.x + (avail.x - ts.x) * 0.5f, p.y + px(30)), col::text3, t);
-  }
-  ImGui::EndChild();
+  drawInfo(ImVec2(pos.x + 1, pos.y + viewerH), ImVec2(size.x - 1, size.y - viewerH));
   endPanel();
 
   // Between the view and the info.
@@ -92,6 +74,31 @@ void App::drawInspector(ImVec2 pos, ImVec2 size) {
     viewerFrac_ = std::clamp(frac / size.y, 0.15f, 0.9f);
     uiStateDirtyAt_ = ImGui::GetTime();
   }
+}
+
+// The details of what's shown: a model, several, a set; in the current window.
+void App::drawInfo(ImVec2 pos, ImVec2 size) {
+  ImGui::SetCursorScreenPos(pos);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(16), px(14)));
+  ImGui::BeginChild("##info", size, ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::PopStyleVar();
+  const std::vector<int64_t> sel = selectedIds();
+  const Asset* a = lib_.find(focused_);
+  if (sel.size() > 1) {
+    drawMultiInfo(sel);
+  } else if (a && isSelected(a->id)) {
+    drawAssetInfo(*a);
+  } else if (viewer_.setId && lib_.findSet(viewer_.setId)) {
+    drawSetInfo(viewer_.setId);
+  } else {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const char* t = previewDocked_ ? "Select a model to see it here" : "Select a model in the Library to see it here";
+    const ImVec2 ts = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, t);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddText(fonts.sans, textSize(),
+                                        ImVec2(p.x + (avail.x - ts.x) * 0.5f, p.y + px(30)), col::text3, t);
+  }
+  ImGui::EndChild();
 }
 
 void App::drawViewer(ImVec2 pos, ImVec2 size) {
@@ -129,6 +136,10 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   const float fbScale = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
   const int w = std::max(1, static_cast<int>(size.x * fbScale)), h = std::max(1, static_cast<int>(size.y * fbScale));
   v.aspect = static_cast<float>(w) / h;
+  if (v.reframe && v.mesh.valid()) {
+    v.reframe = false;
+    frameViewer();
+  }
   // Drawn again only when something it shows changed: a still view of a
   // heavy model costs nothing.
   const glm::mat4 viewM = v.camera.viewMatrix();
@@ -184,7 +195,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   } else if (!v.error.empty()) {
     drawIcon(dl, Icon::Warning, ImVec2(c.x, c.y - px(16)), px(22), col::text3);
     centerText(v.error.c_str(), px(4), col::text2);
-  } else if (!v.mesh.valid() && v.assetId == 0) {
+  } else if (!v.mesh.valid() && v.assetId == 0 && v.setId == 0) {
     drawIcon(dl, Icon::Box, ImVec2(c.x, c.y - px(14)), px(30), IM_COL32(60, 60, 60, 255));
     centerText("No model selected", px(14), col::text3);
   }
@@ -271,11 +282,11 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
         if (solo || hov) odl->AddRectFilled(p, ImVec2(p.x + w, p.y + rowH), solo ? col::bg4 : col::bg3, px(5));
         drawIcon(odl, Icon::Layers, ImVec2(p.x + px(13), p.y + rowH * 0.5f), px(12), solo ? col::text : col::text3);
         const std::string tris = formatCount(part.indexCount / 3);
-        const float tw = fonts.mono->CalcTextSizeA(px(12), FLT_MAX, 0, tris.c_str()).x;
+        const float tw = fonts.mono->CalcTextSizeA(px(13), FLT_MAX, 0, tris.c_str()).x;
         textClipped(odl, fonts.sans, px(13), ImVec2(p.x + px(26), p.y + (rowH - px(13)) * 0.5f),
                     solo || hov ? col::text : col::text2, part.name.empty() ? "(unnamed)" : part.name.c_str(),
                     w - px(40) - tw);
-        odl->AddText(fonts.mono, px(12), ImVec2(p.x + w - tw - px(8), p.y + (rowH - px(12)) * 0.5f), col::text3,
+        odl->AddText(fonts.mono, px(13), ImVec2(p.x + w - tw - px(8), p.y + (rowH - px(13)) * 0.5f), col::text3,
                      tris.c_str());
         ImGui::PopID();
       }
@@ -290,6 +301,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     // A column centred under the cube.
     const float b = px(28);
     const ImVec2 b0(end.x - px(8) - px(84) * 0.5f - b * 0.5f, pos.y + px(8) + px(84) + px(6));
+    // (In the library's split: full window too.)
     dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + (viewerOnly_ ? 3 : 4) * b + px(3)),
                       IM_COL32(16, 16, 16, 220), px(7));
     int slot = 0;
@@ -318,7 +330,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     const bool metric = a ? a->metric : viewer_.statsValid && viewer_.stats.metric;
     std::snprintf(buf, sizeof buf, "%s tris   grid %s", formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str(),
                   formatLength(v.gridStep, metric).c_str());
-    const float fs = px(12);
+    const float fs = px(13);
     const ImVec2 ts = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, buf);
     dl->AddText(fonts.mono, fs, ImVec2(end.x - ts.x - px(12), end.y - ts.y - px(12)), col::text3, buf);
   }
@@ -357,7 +369,7 @@ void App::drawAssetInfo(const Asset& a) {
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##path", ImVec2(w, px(18)));
     const bool hov = ImGui::IsItemHovered();
-    textClipped(dl, fonts.mono, px(12), ImVec2(p.x, p.y + px(2)), hov ? col::text2 : col::text3, a.path.c_str(), w);
+    textClipped(dl, fonts.mono, px(13), ImVec2(p.x, p.y + px(2)), hov ? col::text2 : col::text3, a.path.c_str(), w);
     if (hov) tooltip((a.path + "\n\nClick to copy").c_str());
     if (ImGui::IsItemClicked()) {
       ImGui::SetClipboardText(a.path.c_str());
@@ -384,6 +396,10 @@ void App::drawAssetInfo(const Asset& a) {
       collectionMenuItems({a.id});
       ImGui::EndMenu();
     }
+    if (ImGui::BeginMenu("Add to Set")) {
+      setMenuItems({a.id});
+      ImGui::EndMenu();
+    }
     ImGui::Separator();
     if (ImGui::MenuItem("Remove from Library", "Del")) removeFromLibrary({a.id});
     if (ImGui::MenuItem("Delete File...", "Shift+Del")) confirmDelete_ = {a.id};
@@ -398,6 +414,15 @@ void App::drawAssetInfo(const Asset& a) {
     dl->AddText(fonts.sans, textSize(), ImVec2(p.x + px(34), p.y + px(12)), col::text, "File missing");
     dl->AddText(fonts.sans, px(13), ImVec2(p.x + px(34), p.y + px(33)), col::text3, "Moved or deleted outside the app");
     ImGui::Dummy(ImVec2(w, px(70)));
+    // Find it again / leave it out of the library.
+    const float bw = std::floor((w - px(8)) * 0.5f);
+    const bool busy = finding_.count(a.id) != 0;
+    if (button(busy ? "Looking...##findInsp" : "Find File##findInsp", true, bw, Icon::Search, true) && !busy) {
+      pendingFind_ = a.id;
+    }
+    ImGui::SameLine(0, px(8));
+    if (button("Ignore##ignoreInsp", false, bw, Icon::Close, true)) pendingIgnore_ = a.id;
+    ImGui::Dummy(ImVec2(w, px(6)));
   } else if (!a.error.empty()) {
     const ImVec2 p = ImGui::GetCursorScreenPos();
     dl->AddRect(p, ImVec2(p.x + w, p.y + px(62)), col::bg4, px(6));
@@ -430,9 +455,9 @@ void App::drawAssetInfo(const Asset& a) {
       const ImVec2 p = ImGui::GetCursorScreenPos();
       ImGui::Dummy(ImVec2(w, px(24)));
       dl->AddText(fonts.sans, px(13), ImVec2(p.x + px(4), p.y + px(4)), col::text3, label);
-      const float vw = fonts.mono->CalcTextSizeA(px(12.5f), FLT_MAX, 0, value.c_str()).x;
+      const float vw = fonts.mono->CalcTextSizeA(px(13.5f), FLT_MAX, 0, value.c_str()).x;
       const float room = w - px(100);
-      textClipped(dl, fonts.mono, px(12.5f), ImVec2(p.x + w - std::min(vw, room) - px(4), p.y + px(4)), col::text2,
+      textClipped(dl, fonts.mono, px(13.5f), ImVec2(p.x + w - std::min(vw, room) - px(4), p.y + px(4)), col::text2,
                   value.c_str(), room);
     };
     row("Size on disk", formatBytes(a.size));
@@ -491,6 +516,41 @@ void App::drawAssetInfo(const Asset& a) {
   ImGui::Dummy(ImVec2(0, px(10)));
 }
 
+// A set shown in the view: its name, what's in it, and the way into it.
+void App::drawSetInfo(int64_t setId) {
+  const ModelSet* s = lib_.findSet(setId);
+  if (!s) return;
+  const float w = ImGui::GetContentRegionAvail().x;
+  const std::vector<int64_t> members = lib_.setMembers(setId);
+  int64_t bytes = 0;
+  for (int64_t id : members) {
+    if (const Asset* a = lib_.find(id)) bytes += a->size;
+  }
+  ImGui::PushFont(nullptr, px(16));
+  ImGui::TextUnformatted(s->name.c_str());
+  ImGui::PopFont();
+  dimText(("Set of " + std::to_string(members.size()) + (members.size() == 1 ? " model" : " models") +
+           ", laid out side by side in the view").c_str());
+  ImGui::Dummy(ImVec2(0, px(6)));
+  const float cw = (w - px(8)) * 0.5f;
+  statCard("TOTAL TRIANGLES", viewer_.statsValid ? formatCount(viewer_.stats.triangles) : std::string("—"), cw);
+  ImGui::SameLine(0, px(8));
+  statCard("TOTAL SIZE", formatBytes(bytes), cw);
+  if (viewer_.statsValid) {
+    char buf[96];
+    const glm::vec3 d = viewer_.stats.size;
+    std::snprintf(buf, sizeof buf, "%.2f x %.2f x %.2f", d.x, d.y, d.z);
+    statCard(viewer_.stats.metric ? "LAYOUT SIZE (M)" : "LAYOUT SIZE (FILE UNITS)", buf, w);
+  }
+  ImGui::Dummy(ImVec2(0, px(6)));
+  const bool inside = source_.kind == SourceKind::Set && source_.id == setId;
+  if (!inside && button("Open Set", true, w, Icon::Layers, true)) {
+    openSet(setId, source_.kind == SourceKind::Collection ? source_.id : 0);
+  }
+  if (!inside) ImGui::Dummy(ImVec2(0, px(2)));
+  if (button("Rename...", false, w)) renameSet_ = setId;
+}
+
 void App::drawMultiInfo(const std::vector<int64_t>& ids) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const float w = ImGui::GetContentRegionAvail().x;
@@ -517,6 +577,8 @@ void App::drawMultiInfo(const std::vector<int64_t>& ids) {
     collectionMenuItems(ids);
     ImGui::EndPopup();
   }
+  ImGui::Dummy(ImVec2(0, px(2)));
+  if (button("Make a Set  (Ctrl+G)", false, w, Icon::Layers, true)) newSetFrom(ids);
   ImGui::Dummy(ImVec2(0, px(2)));
   if (button("Remove from Library", false, w, Icon::Close, true)) removeFromLibrary(ids);
   ImGui::Dummy(ImVec2(0, px(2)));
