@@ -198,6 +198,8 @@ void App::applyLibrarySettings() {
 }
 
 void App::shutdown() {
+  // Gone from the screen at once (the background work may take a moment to stop).
+  if (window_) glfwHideWindow(window_);
   saveUiState();
   saveWindowPlace();
   stopping_ = true;  // (a big file still loading gives up)
@@ -366,7 +368,7 @@ void App::scanFolder(int64_t folderId) {
   const std::string path = f->path;
   const std::vector<std::string> skip = lib_.excludedFolders();
   jobs_->run([this, folderId, path, skip] {
-    std::vector<FileEntry> files = ::scanFolder(path, nullptr, &skip);
+    std::vector<FileEntry> files = ::scanFolder(path, &stopping_, &skip);
     jobs_->post([this, folderId, files = std::move(files)] {
       --scansInFlight_;
       lib_.syncFolder(folderId, files);
@@ -433,7 +435,7 @@ void App::findMissing(int64_t id) {
   const int64_t size = a->size;
   const std::vector<std::string> skip = lib_.excludedFolders();
   jobs_->run([this, id, root, name, size, skip] {
-    const std::vector<FileEntry> files = ::scanFolder(root, nullptr, &skip);
+    const std::vector<FileEntry> files = ::scanFolder(root, &stopping_, &skip);
     std::vector<FileEntry> sameName;
     for (const FileEntry& fe : files) {
       if (lower(pathU8(u8(fe.path).filename())) == name) sameName.push_back(fe);
@@ -509,6 +511,7 @@ void App::pumpAnalysis() {
       std::string error;
       auto mesh = std::make_shared<RenderMesh>();
       bool ok = loadModel(path, model, error, [this] { return stopping_.load(); });
+      if (stopping_) return;  // closing: the rest (a big mesh's build) isn't waited for
       ModelStats stats;
       if (ok) {
         try {

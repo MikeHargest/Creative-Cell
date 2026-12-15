@@ -182,7 +182,7 @@ bool loadObj(const std::string& s, Model& out, const CancelFn& cancel) {
 }
 
 // --- STL: one mesh, positions welded where they are equal ---
-void loadStl(const std::string& s, Model& out) {
+bool loadStl(const std::string& s, Model& out, const CancelFn& cancel) {
   SubMesh m;
   std::vector<glm::vec3> corners;
   uint32_t count = 0;
@@ -191,6 +191,7 @@ void loadStl(const std::string& s, Model& out) {
   if (binary) {
     corners.reserve(static_cast<size_t>(count) * 3);
     for (uint32_t t = 0; t < count; ++t) {
+      if ((t & 0xFFFFF) == 0 && cancel && cancel()) return false;
       const char* rec = s.data() + 84 + static_cast<size_t>(t) * 50 + 12;  // past the normal
       for (int k = 0; k < 3; ++k) {
         float v[3];
@@ -202,7 +203,9 @@ void loadStl(const std::string& s, Model& out) {
     // ASCII: every "vertex x y z", three to a facet.
     const char* p = s.c_str();
     const char* end = p + s.size();
+    size_t seen = 0;
     while ((p = std::strstr(p, "vertex")) != nullptr) {
+      if ((++seen & 0xFFFFF) == 0 && cancel && cancel()) return false;
       const char* q = p + 6;
       float v[3];
       for (float& x : v) x = parseFloat(q, end);
@@ -221,12 +224,15 @@ void loadStl(const std::string& s, Model& out) {
   std::unordered_map<glm::vec3, uint32_t, Hash> weld;
   weld.reserve(corners.size() / 2);
   m.indices.reserve(corners.size());
+  size_t done = 0;
   for (const glm::vec3& c : corners) {
+    if ((++done & 0xFFFFF) == 0 && cancel && cancel()) return false;
     auto [it, fresh] = weld.emplace(c, static_cast<uint32_t>(m.positions.size()));
     if (fresh) m.positions.push_back(c);
     m.indices.push_back(it->second);
   }
   if (!m.indices.empty()) out.meshes.push_back(std::move(m));
+  return true;
 }
 
 // --- FBX through ufbx: every mesh where its node puts it, meters, Y up.
@@ -564,7 +570,10 @@ bool loadModelFromMemory(const std::string& data, const std::string& ext, Model&
       return false;
     }
   } else if (ext == ".stl") {
-    loadStl(data, out);
+    if (!loadStl(data, out, cancel)) {
+      error = kCancelled;
+      return false;
+    }
   } else if (ext == ".fbx") {
     if (!loadFbx(data, out, error, cancel)) return false;
   } else {
