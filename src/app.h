@@ -38,6 +38,7 @@ enum class ViewMode { Grid, List };
 struct FolderNode {
   std::string name, path;
   int count = 0;  // models in it and below
+  bool excluded = false;  // kept out of the library: shown dimmed, with a crossed-out eye
   std::vector<FolderNode> children;
 };
 

@@ -580,6 +580,16 @@ void App::loadViewer(int64_t id) {
     viewer_.error = "The file isn't there any more.";
     return;
   }
+  // Changed on disk since the last scan: the entry catches up (size, date;
+  // analyzed again), so the library says what the file tab says.
+  FileEntry e;
+  if (statFile(a->path, e)) {
+    viewer_.fileSize = e.size;
+    if (e.size != a->size || e.mtime != a->mtime) {
+      lib_.addFile(e);
+      a = lib_.find(id);
+    }
+  }
   viewer_.path = a->path;
   startViewerLoad(a->path, id, a->mtime);
 }
@@ -680,6 +690,11 @@ void App::openInViewer(const std::string& path) {
   viewer_.path = normalizePath(path);
   FileEntry e;
   viewer_.fileSize = statFile(viewer_.path, e) ? e.size : 0;
+  // In the library but changed since the last scan: its entry catches up too.
+  if (const Asset* a = lib_.findByPath(viewer_.path); a && !a->hidden && viewer_.fileSize &&
+                                                      (a->size != e.size || a->mtime != e.mtime)) {
+    lib_.addFile(e);
+  }
   const std::string name = pathU8(u8(viewer_.path).filename());
   glfwSetWindowTitle(window_, (name + "  -  Creative Cell").c_str());
   // The models next to it, for the arrows.
@@ -900,12 +915,11 @@ const std::vector<FolderNode>& App::folderTree(int64_t folderId) {
   const WatchedFolder* f = lib_.folder(folderId);
   if (f) {
     root.path = f->path;
-    for (const Asset& a : lib_.assets()) {
-      if (a.hidden || a.folderId != folderId) continue;
-      // The directories between the folder and the file.
-      std::string rel = a.path.size() > f->path.size() + 1 ? a.path.substr(f->path.size() + 1) : "";
+    // Walks the directories of `rel` (relative to the folder, '\\'-separated,
+    // each part ending in a '\\'), making nodes on the way; `count` adds one to each.
+    auto descend = [&](const std::string& rel, bool count) {
       FolderNode* node = &root;
-      ++node->count;
+      if (count) ++node->count;
       size_t start = 0;
       for (size_t slash; (slash = rel.find('\\', start)) != std::string::npos; start = slash + 1) {
         const std::string part = rel.substr(start, slash - start);
@@ -919,8 +933,21 @@ const std::vector<FolderNode>& App::folderTree(int64_t folderId) {
           it = node->children.end() - 1;
         }
         node = &*it;
-        ++node->count;
+        if (count) ++node->count;
       }
+      return node;
+    };
+    for (const Asset& a : lib_.assets()) {
+      if (a.hidden || a.folderId != folderId) continue;
+      // The directories between the folder and the file.
+      descend(a.path.size() > f->path.size() + 1 ? a.path.substr(f->path.size() + 1) : "", true);
+    }
+    // Excluded subfolders stay in the tree, marked, so they can be brought back.
+    for (const std::string& e : lib_.excludedFolders()) {
+      if (e.size() <= f->path.size() + 1 || !pathInside(e, f->path)) continue;
+      FolderNode* node = descend(e.substr(f->path.size() + 1) + "\\", false);
+      node->path = e;
+      node->excluded = true;
     }
     std::function<void(FolderNode&)> sortTree = [&](FolderNode& n) {
       std::sort(n.children.begin(), n.children.end(),
@@ -1071,8 +1098,8 @@ void App::frame() {
     pendingExclude_.clear();
     const int n = lib_.excludeFolder(path);
     if (source_.kind == SourceKind::Folder && !source_.sub.empty() && pathInside(source_.sub, path)) source_.sub.clear();
-    toast("Excluded " + pathU8(u8(path).filename()) + ": " + std::to_string(n) + (n == 1 ? " model" : " models") +
-          " left the library (Settings > Watched Folders brings it back)");
+    toast("Hid " + pathU8(u8(path).filename()) + ": " + std::to_string(n) + (n == 1 ? " model" : " models") +
+          " left the library (its eye in the sidebar brings it back)");
   }
   if (pendingDeleteSet_) {
     const ModelSet* s = lib_.findSet(pendingDeleteSet_);
@@ -1110,6 +1137,10 @@ void App::frame() {
   // open), so the layout doesn't jump when the first file tab appears.
   const float tabH = ui::px(36);
   drawTabBar(ImVec2(0, 0), ImVec2(ImGui::GetIO().DisplaySize.x, tabH));
+  // A tab clicked in the strip switches now: else this frame would run the
+  // library's half, which points the shared 3D view back at its selection
+  // and drops the file that tab has just started loading.
+  viewerOnly_ = activeTab_ >= 0;
   if (activeTab_ == kSettingsTab) {
     settingsFrame(tabH);
     return;

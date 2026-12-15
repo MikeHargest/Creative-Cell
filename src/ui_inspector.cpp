@@ -23,7 +23,7 @@ void statCard(const char* label, const std::string& value, float width) {
   const float h = px(52);
   ImGui::Dummy(ImVec2(width, h));
   dl->AddRectFilled(p, ImVec2(p.x + width, p.y + h), col::bg2, px(6));
-  dl->AddText(fonts.sans, px(12.5f), ImVec2(p.x + px(10), p.y + px(8)), col::text3, label);
+  dl->AddText(fonts.sans, px(12), ImVec2(p.x + px(10), p.y + px(8)), col::text3, label);
   textClipped(dl, fonts.mono, px(14), ImVec2(p.x + px(10), p.y + px(26)), col::text, value.c_str(), width - px(20));
 }
 
@@ -301,8 +301,8 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     // A column centred under the cube.
     const float b = px(28);
     const ImVec2 b0(end.x - px(8) - px(84) * 0.5f - b * 0.5f, pos.y + px(8) + px(84) + px(6));
-    // (In the library's split: full window too.)
-    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + (viewerOnly_ ? 3 : 4) * b + px(3)),
+    // (Full window has no button here: F11, Esc to come back.)
+    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + 3 * b + px(3)),
                       IM_COL32(16, 16, 16, 220), px(7));
     int slot = 0;
     auto next = [&]() { ImGui::SetCursorScreenPos(ImVec2(b0.x, b0.y + b * slot++)); };
@@ -317,20 +317,30 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     }
     next();
     if (iconButton("##turn", Icon::Refresh, b, v.turntable, "Turntable")) v.turntable = !v.turntable;
-    if (!viewerOnly_) next();
-    if (!viewerOnly_ && iconButton("##maximize", viewerMax_ ? Icon::Collapse : Icon::Expand, b, viewerMax_,
-                   viewerMax_ ? "Back  (Esc, F11)" : "Full window  (F11)")) {
-      viewerMax_ = !viewerMax_;
-    }
   }
   // Size of the grid cell and the triangle count, bottom right.
   {
     char buf[96];
     const Asset* a = lib_.find(v.assetId);
     const bool metric = a ? a->metric : viewer_.statsValid && viewer_.stats.metric;
-    std::snprintf(buf, sizeof buf, "%s tris   grid %s", formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str(),
-                  formatLength(v.gridStep, metric).c_str());
     const float fs = px(13);
+    if (viewerOnly_) {
+      // A file tab: the model's numbers bottom left, the grid cell bottom right.
+      std::snprintf(buf, sizeof buf, "grid %s", formatLength(v.gridStep, metric).c_str());
+      std::string meta = formatBytes(v.fileSize);
+      if (v.statsValid) {
+        const ModelStats& s = v.stats;
+        meta = formatCount(s.triangles) + " tris   " + formatCount(s.parts) + (s.parts == 1 ? " mesh   " : " meshes   ") +
+               formatLength(s.size.x, s.metric) + " x " + formatLength(s.size.y, s.metric) + " x " +
+               formatLength(s.size.z, s.metric) + "   " + meta;
+      }
+      const ImVec2 ms = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, meta.c_str());
+      dl->AddText(fonts.mono, fs, ImVec2(pos.x + px(12), end.y - ms.y - px(12)), col::text3, meta.c_str());
+    } else {
+      std::snprintf(buf, sizeof buf, "%s tris   grid %s",
+                    formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str(),
+                    formatLength(v.gridStep, metric).c_str());
+    }
     const ImVec2 ts = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, buf);
     dl->AddText(fonts.mono, fs, ImVec2(end.x - ts.x - px(12), end.y - ts.y - px(12)), col::text3, buf);
   }
@@ -379,10 +389,8 @@ void App::drawAssetInfo(const Asset& a) {
   ImGui::Dummy(ImVec2(0, px(4)));
 
   // Actions.
-  const float bw = (w - px(8) * 2 - px(34)) * 0.5f;
-  if (button("Open", false, bw, Icon::External, true)) openWithDefaultApp(a.path);
-  if (ImGui::IsItemHovered()) tooltip("In the app Windows opens this format with  (Enter)");
-  ImGui::SameLine(0, px(8));
+  // (Opening in the default app: Enter, or a double-click on the card.)
+  const float bw = w - px(8) - px(34);
   if (button("Show in Folder", false, bw, Icon::Reveal, true)) revealInExplorer(a.path);
   ImGui::SameLine(0, px(8));
   {
@@ -455,9 +463,9 @@ void App::drawAssetInfo(const Asset& a) {
       const ImVec2 p = ImGui::GetCursorScreenPos();
       ImGui::Dummy(ImVec2(w, px(24)));
       dl->AddText(fonts.sans, px(13), ImVec2(p.x + px(4), p.y + px(4)), col::text3, label);
-      const float vw = fonts.mono->CalcTextSizeA(px(13.5f), FLT_MAX, 0, value.c_str()).x;
+      const float vw = fonts.mono->CalcTextSizeA(monoSize(), FLT_MAX, 0, value.c_str()).x;
       const float room = w - px(100);
-      textClipped(dl, fonts.mono, px(13.5f), ImVec2(p.x + w - std::min(vw, room) - px(4), p.y + px(4)), col::text2,
+      textClipped(dl, fonts.mono, monoSize(), ImVec2(p.x + w - std::min(vw, room) - px(4), p.y + px(4)), col::text2,
                   value.c_str(), room);
     };
     row("Size on disk", formatBytes(a.size));

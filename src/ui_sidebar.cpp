@@ -12,12 +12,13 @@
 using namespace ui;
 
 namespace {
-enum class RowState { None, Clicked, Toggled };
+enum class RowState { None, Clicked, Toggled, Eye };
 
 // A sidebar row: icon, label, count on the right; `chevron` 0 none, 1
-// closed, 2 open (a click on it toggles).
+// closed, 2 open (a click on it toggles); `eye` 0 none, 1 shown, 2 hidden
+// (an eye at the right end; a click on it gives RowState::Eye).
 RowState sideRow(const char* id, Icon icon, const char* label, int count, bool selected, float indent, int chevron,
-                 bool dim = false) {
+                 bool dim = false, int eye = 0) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float w = ImGui::GetContentRegionAvail().x, h = px(30);
@@ -41,17 +42,29 @@ RowState sideRow(const char* id, Icon icon, const char* label, int count, bool s
   }
   x += px(16);
   const ImU32 fg = selected ? col::text : dim ? col::text3 : col::text2;
-  drawIcon(dl, icon, ImVec2(x + px(7), cy), px(14), selected ? col::text : col::text2);
+  drawIcon(dl, icon, ImVec2(x + px(7), cy), px(14), dim ? col::text3 : selected ? col::text : col::text2);
   x += px(22);
+  float right = e.x - px(10);  // where the count ends
+  bool overEye = false;
+  if (eye) {
+    const ImVec2 ec(e.x - px(16), cy);
+    overEye = hov && ImGui::GetIO().MousePos.x > ec.x - px(11);
+    if (overEye) dl->AddRectFilled(ImVec2(ec.x - px(11), cy - px(11)), ImVec2(ec.x + px(11), cy + px(11)), col::bg4, px(5));
+    drawIcon(dl, eye == 2 ? Icon::EyeOff : Icon::Eye, ec, px(14), overEye ? col::text : eye == 2 ? col::text3 : col::text2);
+    if (overEye) tooltip(eye == 2 ? "Hidden: not in the library, scans skip it. Click to show it again"
+                                  : "Shown in the library. Click to hide it (the files stay on disk)");
+    right = ec.x - px(16);
+  }
   float countW = 0.0f;
   char buf[32] = "";
   if (count >= 0) {
     std::snprintf(buf, sizeof buf, "%s", formatCount(count).c_str());
     countW = fonts.mono->CalcTextSizeA(px(13), FLT_MAX, 0, buf).x;
-    dl->AddText(fonts.mono, px(13), ImVec2(e.x - px(10) - countW, cy - px(6.5f)), selected ? col::text2 : col::text3, buf);
+    dl->AddText(fonts.mono, px(13), ImVec2(right - countW, cy - px(6.5f)), selected ? col::text2 : col::text3, buf);
   }
-  textClipped(dl, fonts.sans, textSize(), ImVec2(x, cy - textSize() * 0.5f), selected || hov ? col::text : fg, label,
-              e.x - x - countW - px(18));
+  textClipped(dl, fonts.sans, textSize(), ImVec2(x, cy - textSize() * 0.5f),
+              dim ? col::text3 : selected || hov ? col::text : fg, label, right - x - countW - px(8));
+  if (clicked && overEye) return RowState::Eye;
   if (toggled) return RowState::Toggled;
   return clicked ? RowState::Clicked : RowState::None;
 }
@@ -90,10 +103,10 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
       drawIcon(panelDl, icon, ImVec2(p.x + px(19), cy), px(15), fg);
       panelDl->AddText(fonts.sans, px(14), ImVec2(p.x + px(36), cy - px(7.5f)), fg, label);
       if (badge) {
-        const float bw = fonts.mono->CalcTextSizeA(px(11.5f), FLT_MAX, 0, badge).x + px(10);
+        const float bw = fonts.mono->CalcTextSizeA(px(11), FLT_MAX, 0, badge).x + px(10);
         const ImVec2 b0(e.x - bw - px(10), cy - px(8));
         panelDl->AddRect(b0, ImVec2(b0.x + bw, b0.y + px(16)), col::bg4, px(3));
-        panelDl->AddText(fonts.mono, px(11.5f), ImVec2(b0.x + px(5), b0.y + px(3)), col::text3, badge);
+        panelDl->AddText(fonts.mono, px(11), ImVec2(b0.x + px(5), b0.y + px(3)), col::text3, badge);
       }
       if (!enabled && hov) tooltip("Marketplace is planned for a later version");
     };
@@ -155,6 +168,7 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     ImGui::PopStyleColor();
   }
   int64_t removeFolder = 0;
+  std::string includeAgain;  // an excluded subfolder whose eye was clicked (done after the rows)
   for (const WatchedFolder& f : lib_.folders()) {
     int count = 0;
     for (const auto& [fid, c] : folderCounts_) {
@@ -189,21 +203,29 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
         ImGui::PushID(n.path.c_str());
         const bool nOpen = expanded_.count(n.path) != 0;
         const bool nSel = source_.kind == SourceKind::Folder && source_.id == f.id && source_.sub == n.path;
-        const RowState nr = sideRow("##sub", Icon::Folder, n.name.c_str(), n.count, nSel, indent,
-                                    n.children.empty() ? 0 : nOpen ? 2 : 1);
+        const RowState nr = sideRow("##sub", Icon::Folder, n.name.c_str(), n.excluded ? -1 : n.count, nSel, indent,
+                                    n.children.empty() ? 0 : nOpen ? 2 : 1, n.excluded, n.excluded ? 2 : 1);
         if (nr == RowState::Toggled) {
           if (nOpen) expanded_.erase(n.path);
           else expanded_.insert(n.path);
-        } else if (nr == RowState::Clicked) {
+        } else if (nr == RowState::Eye) {
+          if (n.excluded) includeAgain = n.path;
+          else pendingExclude_ = n.path;
+        } else if (nr == RowState::Clicked && !n.excluded) {
           pick(Source{SourceKind::Folder, f.id, n.path});
         }
         if (ImGui::BeginPopupContextItem("##subMenu")) {
           if (ImGui::MenuItem("Show in Explorer")) revealInExplorer(n.path);
           ImGui::Separator();
-          if (ImGui::MenuItem("Exclude from Library")) pendingExclude_ = n.path;
-          if (ImGui::IsItemHovered()) {
-            tooltip("Its models (and its subfolders') leave the library and scans skip it;\n"
-                    "the files stay on disk. Settings > Watched Folders brings it back.");
+          if (n.excluded) {
+            if (ImGui::MenuItem("Show in Library")) includeAgain = n.path;
+            if (ImGui::IsItemHovered()) tooltip("Its models come back with a rescan");
+          } else {
+            if (ImGui::MenuItem("Hide from Library")) pendingExclude_ = n.path;
+            if (ImGui::IsItemHovered()) {
+              tooltip("Its models (and its subfolders') leave the library and scans skip it;\n"
+                      "the files stay on disk. The eye next to it brings it back.");
+            }
           }
           ImGui::EndPopup();
         }
@@ -215,6 +237,13 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     ImGui::PopID();
   }
   if (removeFolder) lib_.removeFolder(removeFolder);
+  if (!includeAgain.empty()) {
+    lib_.includeFolder(includeAgain);
+    for (const WatchedFolder& f : lib_.folders()) {
+      if (pathInside(includeAgain, f.path)) scanFolder(f.id);  // (its models come back)
+    }
+    toast("Shown again: " + lastPart(includeAgain));
+  }
 
   // --- collections ---
   ImGui::Dummy(ImVec2(0, px(10)));

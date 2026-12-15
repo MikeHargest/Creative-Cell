@@ -212,7 +212,7 @@ void App::drawSetCards(const std::vector<int64_t>& setIds) {
     }
     // A "SET" badge, like the format badge of a model.
     {
-      const float fs = px(11.5f);
+      const float fs = px(11);
       const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, "SET");
       const ImVec2 b0(t0.x + px(6), t0.y + px(6));
       dl->AddRectFilled(b0, ImVec2(b0.x + bs.x + px(10), b0.y + bs.y + px(6)), IM_COL32(230, 230, 230, 230), px(4));
@@ -495,13 +495,13 @@ void App::drawBrowserToolbar(float width) {
   // (A collection counts its sets too, as one item each.)
   const size_t setCount = source_.kind == SourceKind::Collection ? lib_.setsInCollection(source_.id).size() : 0;
   const std::string count = formatCount(static_cast<int64_t>(visible_.size() + setCount));
-  const float countW = fonts.mono->CalcTextSizeA(px(13.5f), FLT_MAX, 0, count.c_str()).x;
+  const float countW = fonts.mono->CalcTextSizeA(monoSize(), FLT_MAX, 0, count.c_str()).x;
   textClipped(dl, fonts.sans, ts, ImVec2(tx, cy - ts * 0.55f), col::text, title.c_str(),
               std::max(0.0f, titleRoom - countW - px(10)));
   const float tw = std::min(fonts.sans->CalcTextSizeA(ts, FLT_MAX, 0, title.c_str()).x, std::max(0.0f, titleRoom - countW - px(10)));
   float titleEnd = tx + tw;
   if (titleRoom > countW + px(30)) {
-    dl->AddText(fonts.mono, px(13.5f), ImVec2(tx + tw + px(10), cy - px(6)), col::text3, count.c_str());
+    dl->AddText(fonts.mono, monoSize(), ImVec2(tx + tw + px(10), cy - px(6)), col::text3, count.c_str());
     titleEnd += px(10) + countW;
   }
   drawSearch(ImVec2(std::min(titleEnd + searchGap, rx - searchW), cy - chipH * 0.5f), searchW);
@@ -594,7 +594,7 @@ void App::drawGrid() {
         // Format badge.
         {
           const std::string fmt = upper(a->ext);
-          const float fs = px(11.5f);
+          const float fs = px(11);
           const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, fmt.c_str());
           const ImVec2 b0(t0.x + px(6), t0.y + px(6));
           dl->AddRectFilled(b0, ImVec2(b0.x + bs.x + px(10), b0.y + bs.y + px(6)), IM_COL32(10, 10, 10, 200), px(4));
@@ -602,7 +602,7 @@ void App::drawGrid() {
         }
         if (a->missing) {
           const char* m = "MISSING";
-          const float fs = px(11.5f);
+          const float fs = px(11);
           const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, m);
           const ImVec2 b0(t1.x - bs.x - px(16), t0.y + px(6));
           dl->AddRectFilled(b0, ImVec2(t1.x - px(6), b0.y + bs.y + px(6)), IM_COL32(230, 230, 230, 230), px(4));
@@ -753,7 +753,7 @@ void App::drawList() {
       auto monoCell = [&](int column, const std::string& text, ImU32 color = col::text2) {
         ImGui::TableSetColumnIndex(column);
         const ImVec2 cp = ImGui::GetCursorScreenPos();
-        textClipped(dl, fonts.mono, px(13.5f), ImVec2(cp.x, rp.y + (rowH - px(8) - px(13.5f)) * 0.5f), color,
+        textClipped(dl, fonts.mono, monoSize(), ImVec2(cp.x, rp.y + (rowH - px(8) - monoSize()) * 0.5f), color,
                     text.c_str(), ImGui::GetContentRegionAvail().x);
       };
       monoCell(1, upper(a->ext));

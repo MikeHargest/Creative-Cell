@@ -45,7 +45,7 @@ void main() {
   float spec = pow(max(dot(nv, h), 0.0), 48.0) * 0.10;
   float l = 0.16 + 0.12 * hemi + 0.58 * wrap + 0.12 * f + 0.16 * rim;
   if (uAOOn != 0) {
-    float ao = pow(texture(uAO, gl_FragCoord.xy / uViewport).r, 1.4);
+    float ao = pow(texture(uAO, gl_FragCoord.xy / uViewport).r, 2.0);  // (deepened: reads at a glance)
     l *= ao;
     spec *= ao;
   }
@@ -193,8 +193,8 @@ void main() {
 }
 )GLSL";
 
-// Ambient occlusion (as Expanse's): view normals and depth, then 16 samples
-// around each pixel in its hemisphere, then a 4x4 blur.
+// Ambient occlusion: view normals and depth, then the horizons round each
+// pixel (GTAO), then a 4x4 blur that keeps to each surface.
 const char* kGeomVs = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
@@ -235,81 +235,144 @@ uniform sampler2D uGeom;
 uniform mat4 uProj;
 uniform mat4 uInvProj;
 uniform float uRadius;
-uniform vec3 uKernel[16];
 out vec4 oColor;
 vec3 viewPos(vec2 uv, float z) {
   vec4 p = uInvProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
   vec3 ray = p.xyz / p.w;
   return ray * (z / ray.z);
 }
+// Ground-truth AO (Jimenez et al. 2016; Blender's Eevee does the same): in
+// a few slices through the view ray, the highest the geometry rises on
+// either side (the horizons), and the light the hemisphere over the normal
+// gets between them, integrated exactly (cosine-weighted). The occlusion
+// peaks right in a crease and falls off as it should, instead of a soft
+// valley from random samples.
+const int kSlices = 4;
+const int kSteps = 8;  // per side
+const float PI = 3.14159265;
 void main() {
-  vec4 g = texture(uGeom, vUv);
+  ivec2 size = textureSize(uGeom, 0);
+  ivec2 pix = ivec2(gl_FragCoord.xy);
+  vec4 g = texelFetch(uGeom, pix, 0);
   if (g.w == 0.0) {
     oColor = vec4(1.0);
     return;
   }
-  vec3 P = viewPos(vUv, g.w);
+  vec3 P = viewPos((vec2(pix) + 0.5) / vec2(size), g.w);
   vec3 N = normalize(g.xyz);
-  // A turn per pixel from a 4x4 pattern; the blur averages it out.
-  vec2 cell = mod(floor(gl_FragCoord.xy), 4.0);
-  float ang = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
-  vec3 rnd = vec3(cos(ang), sin(ang), 0.37);
-  vec3 T = normalize(rnd - N * dot(rnd, N));
-  mat3 tbn = mat3(T, cross(N, T), N);
-  float occ = 0.0;
-  for (int i = 0; i < 16; ++i) {
-    vec3 s = P + tbn * uKernel[i] * uRadius;
-    vec4 c = uProj * vec4(s, 1.0);
-    vec2 suv = c.xy / c.w * 0.5 + 0.5;
-    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) continue;
-    float sz = texture(uGeom, suv).w;
-    if (sz == 0.0) continue;
-    float range = smoothstep(0.0, 1.0, uRadius / abs(P.z - sz));
-    occ += (sz >= s.z + uRadius * 0.03 ? 1.0 : 0.0) * range;
+  vec3 V = normalize(-P);
+  // The reach in pixels at this depth.
+  float persp = uProj[3][3] == 1.0 ? 1.0 : -P.z;
+  float rPix = uRadius * uProj[1][1] * 0.5 * float(size.y) / persp;
+  if (rPix < 1.0) {
+    oColor = vec4(1.0);
+    return;
   }
-  oColor = vec4(1.0 - occ / 16.0);
+  rPix = min(rPix, float(size.y) * 0.25);
+  // A turn of the slices and a step offset per pixel, from a 4x4 pattern
+  // (Bayer order): the blur's 4x4 window holds each once and evens it out.
+  const float bayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,
+                                    3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+  ivec2 cell = pix & 3;
+  float b = bayer[cell.y * 4 + cell.x];
+  float turn = (b + 0.5) / 16.0;
+  float jitter = fract(b * 0.618034 + 0.25);
+  float falloffRange = uRadius * 0.6;
+  float visibility = 0.0;
+  for (int sl = 0; sl < kSlices; ++sl) {
+    float phi = (float(sl) + turn) * PI / float(kSlices);
+    vec2 omega = vec2(cos(phi), sin(phi));
+    vec3 dirV = vec3(omega, 0.0);
+    vec3 orthoDir = dirV - dot(dirV, V) * V;
+    vec3 axis = normalize(cross(orthoDir, V));
+    vec3 projN = N - axis * dot(N, axis);
+    float projLen = length(projN);
+    if (projLen < 1e-4) continue;
+    float cosN = clamp(dot(projN, V) / projLen, 0.0, 1.0);
+    float n = sign(dot(orthoDir, projN)) * acos(cosN);
+    float low0 = cos(n + PI * 0.5), low1 = cos(n - PI * 0.5);
+    float hc0 = low0, hc1 = low1;
+    for (int st = 0; st < kSteps; ++st) {
+      float s = (float(st) + jitter) / float(kSteps);
+      s = s * s;  // denser near the pixel: creases and contacts
+      vec2 off = omega * max(s * rPix, float(st) + 1.0);
+      for (int side = 0; side < 2; ++side) {
+        vec2 q = vec2(pix) + 0.5 + (side == 0 ? off : -off);
+        if (q.x < 0.0 || q.y < 0.0 || q.x >= float(size.x) || q.y >= float(size.y)) continue;
+        float z = texelFetch(uGeom, ivec2(q), 0).w;
+        if (z == 0.0) continue;
+        vec3 d = viewPos(q / vec2(size), z) - P;
+        float dist = length(d);
+        if (dist < 1e-6) continue;
+        // Past the reach it counts for nothing: what stands far in front
+        // isn't touching, and casts no halo round its outline.
+        float w = clamp((uRadius - dist) / falloffRange, 0.0, 1.0);
+        float shc = dot(d / dist, V);
+        if (side == 0) hc0 = max(hc0, mix(low0, shc, w));
+        else hc1 = max(hc1, mix(low1, shc, w));
+      }
+    }
+    float h0 = -acos(clamp(hc1, -1.0, 1.0));
+    float h1 = acos(clamp(hc0, -1.0, 1.0));
+    h0 = n + clamp(h0 - n, -PI * 0.5, PI * 0.5);
+    h1 = n + clamp(h1 - n, -PI * 0.5, PI * 0.5);
+    float a0 = (cosN + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) * 0.25;
+    float a1 = (cosN + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) * 0.25;
+    visibility += projLen * (a0 + a1);
+  }
+  oColor = vec4(clamp(visibility / float(kSlices), 0.0, 1.0));
 }
 )GLSL";
 
 const char* kBlurFs = R"GLSL(#version 330 core
 in vec2 vUv;
-uniform sampler2D uSrc;
-uniform vec2 uTexel;
+uniform sampler2D uSrc;   // the raw occlusion
+uniform sampler2D uGeom;  // view normals and depth
 out vec4 oColor;
+uniform mat4 uProj;
+uniform mat4 uInvProj;
+vec3 viewPos(vec2 uv, float z) {
+  vec4 p = uInvProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+  vec3 ray = p.xyz / p.w;
+  return ray * (z / ray.z);
+}
+// The 4x4 window of the occlusion's pattern, whole pixels (no filtering:
+// each of the 16 turns counted once), only from the pixel's own surface: a
+// neighbour counts as far as it lies in this pixel's plane, within about a
+// pixel. A face is smoothed over its whole width (seen edge-on too), while
+// an edge, a crease or a silhouette stays as sharp as the model draws it.
 void main() {
-  float sum = 0.0;
-  for (int y = -2; y < 2; ++y) {
-    for (int x = -2; x < 2; ++x) sum += texture(uSrc, vUv + (vec2(x, y) + 0.5) * uTexel).r;
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  ivec2 size = textureSize(uSrc, 0);
+  vec4 g = texelFetch(uGeom, p, 0);
+  if (g.w == 0.0) {
+    oColor = vec4(1.0);
+    return;
   }
-  oColor = vec4(sum / 16.0);
+  vec3 n = normalize(g.xyz);
+  vec3 P = viewPos((vec2(p) + 0.5) / vec2(size), g.w);
+  // One pixel's width at this depth.
+  float pix = (uProj[3][3] == 1.0 ? 1.0 : abs(g.w)) * 2.0 / (uProj[1][1] * float(size.y));
+  float sum = 0.0, wsum = 0.0;
+  for (int y = -2; y < 2; ++y) {
+    for (int x = -2; x < 2; ++x) {
+      ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
+      vec4 gq = texelFetch(uGeom, q, 0);
+      if (gq.w == 0.0) continue;
+      vec3 Q = viewPos((vec2(q) + 0.5) / vec2(size), gq.w);
+      float d = abs(dot(n, Q - P)) / (pix * 1.5);
+      float w = exp(-d * d) * max(dot(n, normalize(gq.xyz)), 0.0);
+      sum += texelFetch(uSrc, q, 0).r * w;
+      wsum += w;
+    }
+  }
+  oColor = vec4(wsum > 1e-4 ? sum / wsum : texelFetch(uSrc, p, 0).r);
 }
 )GLSL";
 
 constexpr int kShadowSize = 2048;
 constexpr GLenum kDrawFramebufferBinding = 0x8CA6;  // GL_DRAW_FRAMEBUFFER_BINDING
 
-// Hemisphere of sample offsets (z up), denser near the middle.
-const glm::vec3* ssaoKernel() {
-  static glm::vec3 kernel[16];
-  static bool made = false;
-  if (!made) {
-    uint32_t seed = 12345u;
-    auto rnd = [&] {
-      seed = seed * 1664525u + 1013904223u;
-      return (seed >> 8) / 16777216.0f;
-    };
-    for (int i = 0; i < 16; ++i) {
-      glm::vec3 v;
-      do {
-        v = glm::vec3(rnd() * 2.0f - 1.0f, rnd() * 2.0f - 1.0f, rnd());
-      } while (glm::length(v) > 1.0f || glm::length(v) < 0.1f || v.z < 0.15f);
-      const float t = static_cast<float>(i) / 16.0f;
-      kernel[i] = glm::normalize(v) * glm::mix(0.15f, 1.0f, t * t);
-    }
-    made = true;
-  }
-  return kernel;
-}
 
 // From the upper front right (yaw 35, 50 degrees above the horizon), as Expanse's default sun.
 glm::vec3 sunDirection() {
@@ -495,8 +558,9 @@ bool Renderer::init() {
     glx::Uniform1i(uloc(prog, "uShadow"), 1);
     glx::Uniform1i(uloc(prog, "uAO"), 2);
   }
-  glx::UseProgram(ssao_);
-  glx::Uniform3fv(uloc(ssao_, "uKernel"), 16, glm::value_ptr(ssaoKernel()[0]));
+  glx::UseProgram(blur_);
+  glx::Uniform1i(uloc(blur_, "uSrc"), 0);
+  glx::Uniform1i(uloc(blur_, "uGeom"), 1);
   glx::UseProgram(0);
   return solid_ && flat_ && grid_ && lit_ && geom_ && ssao_ && blur_;
 }
@@ -580,10 +644,14 @@ void Renderer::drawAo(const GpuMesh& m, const ViewParams& p, int w, int h) {
 
   glx::BindFramebuffer(GL_FRAMEBUFFER, aoBlur_.fbo);
   glx::UseProgram(blur_);
-  const glm::vec2 texel(1.0f / w, 1.0f / h);
-  glx::Uniform2fv(uloc(blur_, "uTexel"), 1, glm::value_ptr(texel));
+  glx::UniformMatrix4fv(uloc(blur_, "uProj"), 1, GL_FALSE, glm::value_ptr(p.proj));
+  glx::UniformMatrix4fv(uloc(blur_, "uInvProj"), 1, GL_FALSE, glm::value_ptr(invProj));
   glBindTexture(GL_TEXTURE_2D, aoRaw_.color);
+  glx::ActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, aoGeom_.color);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glx::ActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 

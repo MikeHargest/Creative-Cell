@@ -47,7 +47,7 @@ float monoSize();   // numbers
 
 enum class Icon {
   Search, Grid, List, Folder, FolderPlus, Collection, Plus, Gear, User, Store, Clock, Box, Warning, Trash,
-  External, Reveal, Close, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Frame, Refresh, Import, Copy, Dots, Layers, Check, PanelLeft, PanelRight, Expand, Collapse
+  External, Reveal, Close, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Frame, Refresh, Import, Copy, Dots, Layers, Check, PanelLeft, PanelRight, Expand, Collapse, Eye, EyeOff
 };
 void drawIcon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color);
 

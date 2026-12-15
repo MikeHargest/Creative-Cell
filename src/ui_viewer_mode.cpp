@@ -194,7 +194,10 @@ void App::drawTabBar(ImVec2 pos, ImVec2 size) {
       dl->AddRectFilled(p0, p1, col::bg0, r, ImDrawFlags_RoundCornersTop);
       // (On pixel centers: a 1 px line stays sharp.)
       const float x0 = std::floor(p0.x) + 0.5f, x1 = std::floor(p1.x) - 0.5f, y0 = std::floor(p0.y) + 0.5f;
-      dl->AddLine(ImVec2(x0 + 1.0f, p1.y - 1), ImVec2(x1 - 1.0f, p1.y - 1), col::bg0, 2.0f);  // over the strip's bottom line
+      // Over the strip's bottom line; the Library keeps it: the sidebar's
+      // divider ends on it, instead of running up into the tab.
+      if (index != -1) dl->AddLine(ImVec2(x0 + 1.0f, p1.y - 1), ImVec2(x1 - 1.0f, p1.y - 1), col::bg0, 2.0f);
+      else dl->AddLine(ImVec2(x0, p1.y - 1), ImVec2(x1, p1.y - 1), col::tabLine);
       dl->PathLineTo(ImVec2(x0, p1.y));
       dl->PathArcToFast(ImVec2(x0 + r, y0 + r), r, 6, 9);   // left side up, round the top-left corner
       dl->PathArcToFast(ImVec2(x1 - r, y0 + r), r, 9, 12);  // the top, round the top-right corner
@@ -369,15 +372,12 @@ void App::drawViewerModeBar(ImVec2 pos, ImVec2 size) {
     }
     char buf[32];
     std::snprintf(buf, sizeof buf, "%d / %zu", i + 1, siblings_.size());
-    dl->AddText(fonts.mono, px(13.5f), ImVec2(x, cy - px(6)), col::text3, buf);
-    x += fonts.mono->CalcTextSizeA(px(13.5f), FLT_MAX, 0, buf).x + px(16);
+    dl->AddText(fonts.mono, monoSize(), ImVec2(x, cy - px(6)), col::text3, buf);
+    x += fonts.mono->CalcTextSizeA(monoSize(), FLT_MAX, 0, buf).x + px(16);
   }
 
   // Right side: what can be done with it.
-  float rx = pos.x + size.x - px(12);
-  rx -= b;
-  ImGui::SetCursorScreenPos(ImVec2(rx, cy - b * 0.5f));
-  if (iconButton("##settings", Icon::Gear, b, false, "Settings  (Ctrl+,)")) openSettings();
+  float rx = pos.x + size.x - px(4);
   auto action = [&](const char* label, Icon icon, bool primary) {
     const float w = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, label).x + px(44);
     rx -= w + px(8);
@@ -403,17 +403,9 @@ void App::drawViewerModeBar(ImVec2 pos, ImVec2 size) {
   }
   if (action("Show in Folder", Icon::Reveal, false)) revealInExplorer(viewer_.path);
 
-  // Name and numbers, in what's left between.
+  // The name, in what's left between (its numbers are in the view, bottom left).
   const float room = rx - x - px(16);
   const std::string name = pathU8(u8(viewer_.path).filename());
-  textClipped(dl, fonts.sans, px(15), ImVec2(x, cy - px(17)), col::text, name.c_str(), room);
-  std::string meta = formatBytes(viewer_.fileSize);
-  if (viewer_.statsValid) {
-    const ModelStats& s = viewer_.stats;
-    meta = formatCount(s.triangles) + " tris   " + formatCount(s.vertices) + " verts   " + formatCount(s.parts) +
-           (s.parts == 1 ? " mesh   " : " meshes   ") + formatLength(s.size.x, s.metric) + " x " +
-           formatLength(s.size.y, s.metric) + " x " + formatLength(s.size.z, s.metric) + "   " + meta;
-  }
-  textClipped(dl, fonts.mono, px(13), ImVec2(x, cy + px(3)), col::text3, meta.c_str(), room);
+  textClipped(dl, fonts.sans, px(15), ImVec2(x, cy - px(15) * 0.5f), col::text, name.c_str(), room);
   endPanel();
 }

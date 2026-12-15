@@ -38,7 +38,7 @@ float s() { return g_scale; }
 void setScale(float scale) { g_scale = scale > 0.5f ? scale : 1.0f; }
 
 float textSize() { return px(14.0f); }
-float smallSize() { return px(13.5f); }
+float smallSize() { return px(13.0f); }
 float monoSize() { return px(13.0f); }
 
 void loadFonts() {
@@ -52,7 +52,7 @@ void loadFonts() {
   cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
   fonts.sans = io.Fonts->AddFontFromFileTTF(fontPath("Inter-Medium.ttf").c_str(), textSize(), &cfg);
   if (!fonts.sans) fonts.sans = io.Fonts->AddFontDefault();
-  fonts.mono = io.Fonts->AddFontFromFileTTF(fontPath("JetBrainsMono-Regular.ttf").c_str(), monoSize(), &cfg);
+  fonts.mono = io.Fonts->AddFontFromFileTTF(fontPath("JetBrainsMono-Medium.ttf").c_str(), monoSize(), &cfg);
   if (!fonts.mono) fonts.mono = fonts.sans;
   io.FontDefault = fonts.sans;
 }
@@ -328,6 +328,20 @@ void drawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float size, ImU32 color) {
       L(-0.7f, 0.0f, -0.2f, 0.5f);
       L(-0.2f, 0.5f, 0.7f, -0.5f);
       break;
+    case Icon::Eye:
+    case Icon::EyeOff: {
+      // An almond with a pupil; crossed out when hidden.
+      ImVec2 pts[26];
+      for (int i = 0; i < 13; ++i) {
+        const float x = -0.9f + 1.8f * i / 12.0f, y = 0.55f * (1.0f - (x / 0.9f) * (x / 0.9f));
+        pts[i] = P(x, -y);
+        pts[25 - i] = P(x, y);
+      }
+      dl->AddPolyline(pts, 26, color, t, ImDrawFlags_Closed);
+      dl->AddCircle(c, h * 0.24f, color, 0, t);
+      if (icon == Icon::EyeOff) L(-0.75f, 0.75f, 0.75f, -0.75f);
+      break;
+    }
   }
 }
 
@@ -408,7 +422,7 @@ bool sectionHeader(const char* label, Icon right, bool withButton, const char* t
   const float w = ImGui::GetContentRegionAvail().x;
   const float h = px(26);
   ImGui::Dummy(ImVec2(w - (withButton ? px(22) : 0.0f), h));
-  const float fs = px(12.5f);
+  const float fs = px(12);
   dl->AddText(fonts.sans, fs, ImVec2(pos.x + px(4), pos.y + (h - fs) * 0.5f), col::text3, label);
   bool clicked = false;
   if (withButton) {
@@ -434,7 +448,7 @@ bool foldHeader(const char* label, bool& open, Icon right, bool withButton, cons
   if (hov) dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), col::bg2, px(5));
   const ImU32 fg = hov ? col::text2 : col::text3;
   drawIcon(dl, open ? Icon::ChevronDown : Icon::ChevronRight, ImVec2(pos.x + px(9), pos.y + h * 0.5f), px(10), fg);
-  const float fs = px(12.5f);
+  const float fs = px(12);
   dl->AddText(fonts.sans, fs, ImVec2(pos.x + px(20), pos.y + (h - fs) * 0.5f), fg, label);
   bool clicked = false;
   if (withButton) {

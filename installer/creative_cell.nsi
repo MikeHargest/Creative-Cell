@@ -13,7 +13,7 @@ Unicode true
 !define APP_EXE       "CreativeCell.exe"
 !define THUMB_DLL     "cc_thumbs.dll"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.3.1"
+  !define APP_VERSION "0.4.0"
 !endif
 !define APP_PUBLISHER "Mike Hargest"
 !define APP_KEY       "Software\CreativeCell"
@@ -128,9 +128,10 @@ Section "${APP_NAME} (required)" SecApp
   File "..\assets\app_icon.png"
   SetOutPath "$INSTDIR\assets\fonts"
   Delete "$INSTDIR\assets\fonts\Inter.ttf"  ; (the font of earlier versions)
+  Delete "$INSTDIR\assets\fonts\JetBrainsMono-Regular.ttf"  ; (the mono font of earlier versions)
   File "..\assets\fonts\Inter-Medium.ttf"
   File "..\assets\fonts\Inter-OFL.txt"
-  File "..\assets\fonts\JetBrainsMono-Regular.ttf"
+  File "..\assets\fonts\JetBrainsMono-Medium.ttf"
   File "..\assets\fonts\JetBrainsMono-OFL.txt"
   SetOutPath "$INSTDIR"
 
@@ -204,9 +205,10 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_LICENSES.txt"
   Delete "$INSTDIR\assets\fonts\Inter.ttf"
+  Delete "$INSTDIR\assets\fonts\JetBrainsMono-Regular.ttf"
   Delete "$INSTDIR\assets\fonts\Inter-Medium.ttf"
   Delete "$INSTDIR\assets\fonts\Inter-OFL.txt"
-  Delete "$INSTDIR\assets\fonts\JetBrainsMono-Regular.ttf"
+  Delete "$INSTDIR\assets\fonts\JetBrainsMono-Medium.ttf"
   Delete "$INSTDIR\assets\fonts\JetBrainsMono-OFL.txt"
   RMDir "$INSTDIR\assets\fonts"
   Delete "$INSTDIR\assets\app_icon.png"
