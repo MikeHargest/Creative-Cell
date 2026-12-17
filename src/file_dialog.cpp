@@ -25,21 +25,17 @@ std::string itemPath(IShellItem* item) {
   }
   return out;
 }
-}  // namespace
-
-std::vector<std::string> openModelFilesDialog(GLFWwindow* window) {
+// Files picked (several at once) of these types; the first type is shown first.
+std::vector<std::string> openFilesDialog(GLFWwindow* window, const wchar_t* title, const COMDLG_FILTERSPEC* types,
+                                         UINT typeCount) {
   std::vector<std::string> out;
   IFileOpenDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return out;
   DWORD opts = 0;
   dlg->GetOptions(&opts);
   dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
-  const COMDLG_FILTERSPEC types[] = {
-      {L"3D models (*.fbx; *.obj; *.gltf; *.glb; *.stl)", L"*.fbx;*.obj;*.gltf;*.glb;*.stl"},
-      {L"All files", L"*.*"},
-  };
-  dlg->SetFileTypes(2, types);
-  dlg->SetTitle(L"Add Files");
+  dlg->SetFileTypes(typeCount, types);
+  dlg->SetTitle(title);
   if (SUCCEEDED(dlg->Show(glfwGetWin32Window(window)))) {
     IShellItemArray* items = nullptr;
     if (SUCCEEDED(dlg->GetResults(&items))) {
@@ -58,6 +54,23 @@ std::vector<std::string> openModelFilesDialog(GLFWwindow* window) {
   }
   dlg->Release();
   return out;
+}
+}  // namespace
+
+std::vector<std::string> openModelFilesDialog(GLFWwindow* window) {
+  const COMDLG_FILTERSPEC types[] = {
+      {L"3D models (*.fbx; *.obj; *.gltf; *.glb; *.stl; *.step; *.stp; *.3mf; *.ply; *.dae; *.3ds; *.amf; *.off)",
+       L"*.fbx;*.obj;*.gltf;*.glb;*.stl;*.step;*.stp;*.3mf;*.ply;*.dae;*.3ds;*.amf;*.off"},
+      {L"All files", L"*.*"},
+  };
+  return openFilesDialog(window, L"Add Files", types, 2);
+}
+
+std::vector<std::string> openMatcapFilesDialog(GLFWwindow* window) {
+  const COMDLG_FILTERSPEC types[] = {
+      {L"Matcap images (*.png; *.jpg; *.jpeg)", L"*.png;*.jpg;*.jpeg"},
+  };
+  return openFilesDialog(window, L"Add Matcaps", types, 1);
 }
 
 std::string pickFolderDialog(GLFWwindow* window, const char* title) {

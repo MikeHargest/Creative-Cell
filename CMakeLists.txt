@@ -72,6 +72,9 @@ endif()
 # the self-test links it too) ---
 add_library(cc_core STATIC
   src/model_loader.cpp
+  src/animation.cpp
+  src/formats.cpp
+  src/step.cpp
   src/library.cpp
   src/scanner.cpp
   src/util.cpp
@@ -98,8 +101,10 @@ add_executable(creative_cell
   src/ui_sidebar.cpp
   src/ui_browser.cpp
   src/ui_inspector.cpp
+  src/ui_timeline.cpp
   src/renderer.cpp
   src/thumbs.cpp
+  src/matcaps.cpp
   src/nav_cube.cpp
   src/camera.cpp
   src/gl_loader.cpp
@@ -133,7 +138,7 @@ endif()
 
 # --- Explorer's thumbnails of 3D files (a shell extension; the app
 # registers it from Settings > Windows) ---
-add_library(cc_thumbs SHARED src/thumb_provider.cpp src/thumb_provider.def)
+add_library(cc_thumbs SHARED src/thumb_provider.cpp src/thumb_provider.def src/stb_impl.cpp)
 target_link_libraries(cc_thumbs PRIVATE cc_core shlwapi)
 # A check of the DLL as Explorer uses it: thumbnail of a file to a PNG.
 add_executable(cc_thumbtest tests/thumbtest.cpp src/stb_impl.cpp)

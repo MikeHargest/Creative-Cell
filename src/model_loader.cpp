@@ -15,6 +15,7 @@
 
 #include <glm/gtc/type_ptr.hpp>
 
+#include "formats.h"
 #include "ufbx/ufbx.h"
 
 #define CGLTF_IMPLEMENTATION
@@ -75,6 +76,7 @@ bool loadObj(const std::string& s, Model& out, const CancelFn& cancel) {
     std::string name;
     std::vector<uint32_t> idx;
     std::vector<int32_t> nidx;  // per corner, -1 when the face has none
+    std::vector<uint32_t> edges;  // the faces' sides (file position indices), 2 each
   };
   std::vector<Raw> raws;
   auto begin = [&](std::string name) {
@@ -82,7 +84,7 @@ bool loadObj(const std::string& s, Model& out, const CancelFn& cancel) {
       if (!name.empty()) raws.back().name = std::move(name);
       return;
     }
-    raws.push_back({std::move(name), {}, {}});
+    raws.push_back({std::move(name), {}, {}, {}});
   };
   const char* p = s.c_str();
   const char* end = p + s.size();
@@ -141,6 +143,16 @@ bool loadObj(const std::string& s, Model& out, const CancelFn& cancel) {
       if (raws.empty()) begin("");
       Raw& r = raws.back();
       const long np = static_cast<long>(pos.size()), nn = static_cast<long>(nrm.size());
+      // Its sides, as the file has them (the fan below cuts it into triangles).
+      if (face.size() >= 3) {
+        for (size_t k = 0; k < face.size(); ++k) {
+          const long a = face[k], b = face[(k + 1) % face.size()];
+          if (a >= 0 && a < np && b >= 0 && b < np && a != b) {
+            r.edges.push_back(static_cast<uint32_t>(a));
+            r.edges.push_back(static_cast<uint32_t>(b));
+          }
+        }
+      }
       for (size_t k = 2; k < face.size(); ++k) {
         const size_t c[3] = {0, k - 1, k};
         bool ok = true;
@@ -169,6 +181,13 @@ bool loadObj(const std::string& s, Model& out, const CancelFn& cancel) {
         used.push_back(i);
       }
       m.indices.push_back(remap[i]);
+    }
+    // (a side's ends are corners of its face's triangles, so remapped; a
+    // face dropped for a bad index can leave one out: skipped)
+    m.edges.reserve(r.edges.size());
+    for (size_t k = 0; k + 1 < r.edges.size(); k += 2) {
+      const uint32_t a = remap[r.edges[k]], b = remap[r.edges[k + 1]];
+      if (a != UINT32_MAX && b != UINT32_MAX) m.edges.push_back(a), m.edges.push_back(b);
     }
     for (uint32_t i : used) remap[i] = UINT32_MAX;
     const bool allNormals = std::all_of(r.nidx.begin(), r.nidx.end(), [](int32_t n) { return n >= 0; });
@@ -214,22 +233,45 @@ bool loadStl(const std::string& s, Model& out, const CancelFn& cancel) {
     }
     corners.resize(corners.size() / 3 * 3);
   }
-  struct Hash {
-    size_t operator()(const glm::vec3& v) const {
-      uint32_t b[3];
-      std::memcpy(b, &v, 12);
-      return (b[0] * 73856093u) ^ (b[1] * 19349663u) ^ (b[2] * 83492791u);
-    }
+  // Welded by their bits in a flat table (open addressing: slots hold a
+  // position's number) — a node-per-entry map was most of a big file's time.
+  // Positions come out in the order they're first seen, as before.
+  auto hash = [](const glm::vec3& v) {
+    uint32_t b[3];
+    std::memcpy(b, &v, 12);
+    uint64_t h = (uint64_t(b[0]) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(b[1]) * 0xC2B2AE3D27D4EB4Full) ^
+                 (uint64_t(b[2]) * 0x165667B19E3779F9ull);
+    h ^= h >> 31;
+    h *= 0xBF58476D1CE4E5B9ull;
+    return h ^ (h >> 29);
   };
-  std::unordered_map<glm::vec3, uint32_t, Hash> weld;
-  weld.reserve(corners.size() / 2);
+  auto same = [](const glm::vec3& a, const glm::vec3& b) { return std::memcmp(&a, &b, 12) == 0; };
+  size_t cap = 1024;
+  while (cap < corners.size() / 2) cap <<= 1;  // (a closed mesh has ~1/6 as many positions as corners)
+  std::vector<uint32_t> table(cap, UINT32_MAX);
   m.indices.reserve(corners.size());
+  m.positions.reserve(corners.size() / 5);
   size_t done = 0;
   for (const glm::vec3& c : corners) {
     if ((++done & 0xFFFFF) == 0 && cancel && cancel()) return false;
-    auto [it, fresh] = weld.emplace(c, static_cast<uint32_t>(m.positions.size()));
-    if (fresh) m.positions.push_back(c);
-    m.indices.push_back(it->second);
+    size_t slot = hash(c) & (cap - 1);
+    while (table[slot] != UINT32_MAX && !same(m.positions[table[slot]], c)) slot = (slot + 1) & (cap - 1);
+    if (table[slot] == UINT32_MAX) {
+      table[slot] = static_cast<uint32_t>(m.positions.size());
+      m.positions.push_back(c);
+      if (m.positions.size() * 10 > cap * 7) {  // over 70% full: twice the size, filled again
+        cap <<= 1;
+        table.assign(cap, UINT32_MAX);
+        for (uint32_t i = 0; i < m.positions.size(); ++i) {
+          size_t s = hash(m.positions[i]) & (cap - 1);
+          while (table[s] != UINT32_MAX) s = (s + 1) & (cap - 1);
+          table[s] = i;
+        }
+        m.indices.push_back(static_cast<uint32_t>(m.positions.size() - 1));
+        continue;
+      }
+    }
+    m.indices.push_back(table[slot]);
   }
   if (!m.indices.empty()) out.meshes.push_back(std::move(m));
   return true;
@@ -244,13 +286,15 @@ ufbx_progress_result fbxProgress(void* user, const ufbx_progress*) {
   return cancel() ? UFBX_PROGRESS_CANCEL : UFBX_PROGRESS_CONTINUE;
 }
 
-ufbx_load_opts fbxOptions(const CancelFn& cancel) {
+ufbx_load_opts fbxOptions(const CancelFn& cancel, bool animation) {
   ufbx_load_opts opts = {};
   opts.target_axes = ufbx_axes_right_handed_y_up;
   opts.target_unit_meters = 1.0f;
   opts.space_conversion = UFBX_SPACE_CONVERSION_MODIFY_GEOMETRY;
   opts.generate_missing_normals = true;
-  opts.ignore_animation = true;
+  opts.ignore_animation = !animation;
+  // (so a node's world is its parents' times its own TRS: what the rig composes)
+  if (animation) opts.inherit_mode_handling = UFBX_INHERIT_MODE_HANDLING_COMPENSATE;
   opts.ignore_embedded = true;
   opts.read_buffer_size = 4u << 20;  // (the default 16 KB reads a big file slowly)
   if (cancel) {
@@ -261,8 +305,105 @@ ufbx_load_opts fbxOptions(const CancelFn& cancel) {
   return opts;
 }
 
+glm::mat4 toGlm(const ufbx_matrix& m) {
+  return glm::mat4(glm::vec4(m.m00, m.m10, m.m20, 0.0f), glm::vec4(m.m01, m.m11, m.m21, 0.0f),
+                   glm::vec4(m.m02, m.m12, m.m22, 0.0f), glm::vec4(m.m03, m.m13, m.m23, 1.0f));
+}
+glm::vec3 toGlm(const ufbx_vec3& v) { return glm::vec3(v.x, v.y, v.z); }
+glm::quat toGlm(const ufbx_quat& q) { return glm::quat(static_cast<float>(q.w), q.x, q.y, q.z); }
+
+// The scene's node tree and its animations (baked to keys). `index`: a
+// node's typed id -> its place in the rig (parents first). Null when nothing moves.
+std::shared_ptr<Rig> fbxRig(const ufbx_scene* scene, std::vector<int>& index) {
+  if (scene->anim_stacks.count == 0) return nullptr;
+  auto rig = std::make_shared<Rig>();
+  if (scene->settings.frames_per_second > 0.0) rig->fps = static_cast<float>(scene->settings.frames_per_second);
+  std::vector<const ufbx_node*> order(scene->nodes.data, scene->nodes.data + scene->nodes.count);
+  std::stable_sort(order.begin(), order.end(),
+                   [](const ufbx_node* a, const ufbx_node* b) { return a->node_depth < b->node_depth; });
+  index.assign(scene->nodes.count, -1);
+  for (const ufbx_node* n : order) {
+    index[n->typed_id] = static_cast<int>(rig->nodes.size());
+    AnimNode an;
+    an.name.assign(n->name.data, n->name.length);
+    an.parent = n->parent ? index[n->parent->typed_id] : -1;
+    an.t = toGlm(n->local_transform.translation);
+    an.r = toGlm(n->local_transform.rotation);
+    an.s = toGlm(n->local_transform.scale);
+    rig->nodes.push_back(std::move(an));
+  }
+  std::vector<AnimClip> still;  // clips where nothing moves (a leftover take): only if there's nothing else
+  for (size_t si = 0; si < scene->anim_stacks.count; ++si) {
+    const ufbx_anim_stack* stack = scene->anim_stacks.data[si];
+    ufbx_bake_opts bo = {};
+    bo.trim_start_time = true;
+    bo.resample_rate = rig->fps;
+    ufbx_error berr;
+    ufbx_baked_anim* baked = ufbx_bake_anim(scene, stack->anim, &bo, &berr);
+    if (!baked) continue;
+    AnimClip clip;
+    clip.name.assign(stack->name.data, stack->name.length);
+    clip.duration = static_cast<float>(baked->playback_duration > 0.0 ? baked->playback_duration
+                                                                      : baked->key_time_max - baked->key_time_min);
+    std::vector<float> allTimes;
+    for (size_t k = 0; k < baked->nodes.count; ++k) {
+      const ufbx_baked_node& bn = baked->nodes.data[k];
+      if (bn.typed_id >= index.size() || index[bn.typed_id] < 0) continue;
+      AnimTrack tr;
+      tr.node = index[bn.typed_id];
+      bool moves = false;
+      if (!bn.constant_translation) {
+        for (const ufbx_baked_vec3& key : bn.translation_keys) {
+          tr.tTimes.push_back(static_cast<float>(key.time));
+          tr.tValues.push_back(toGlm(key.value));
+          if (key.flags & UFBX_BAKED_KEY_KEYFRAME) clip.keyTimes.push_back(static_cast<float>(key.time));
+          allTimes.push_back(static_cast<float>(key.time));
+        }
+        moves = true;
+      }
+      if (!bn.constant_rotation) {
+        for (const ufbx_baked_quat& key : bn.rotation_keys) {
+          tr.rTimes.push_back(static_cast<float>(key.time));
+          tr.rValues.push_back(toGlm(key.value));
+          if (key.flags & UFBX_BAKED_KEY_KEYFRAME) clip.keyTimes.push_back(static_cast<float>(key.time));
+          allTimes.push_back(static_cast<float>(key.time));
+        }
+        moves = true;
+      }
+      if (!bn.constant_scale) {
+        for (const ufbx_baked_vec3& key : bn.scale_keys) {
+          tr.sTimes.push_back(static_cast<float>(key.time));
+          tr.sValues.push_back(toGlm(key.value));
+          if (key.flags & UFBX_BAKED_KEY_KEYFRAME) clip.keyTimes.push_back(static_cast<float>(key.time));
+          allTimes.push_back(static_cast<float>(key.time));
+        }
+        moves = true;
+      }
+      // (a constant channel that isn't the rest value: one key holds it)
+      if (bn.constant_translation && bn.translation_keys.count) {
+        tr.tTimes.push_back(0.0f), tr.tValues.push_back(toGlm(bn.translation_keys.data[0].value));
+      }
+      if (bn.constant_rotation && bn.rotation_keys.count) {
+        tr.rTimes.push_back(0.0f), tr.rValues.push_back(toGlm(bn.rotation_keys.data[0].value));
+      }
+      if (bn.constant_scale && bn.scale_keys.count) {
+        tr.sTimes.push_back(0.0f), tr.sValues.push_back(toGlm(bn.scale_keys.data[0].value));
+      }
+      (void)moves;
+      clip.tracks.push_back(std::move(tr));
+    }
+    ufbx_free_baked_anim(baked);
+    if (clip.keyTimes.empty()) clip.keyTimes = allTimes;  // (no flags: every baked key)
+    finishClip(clip);
+    if (clip.duration > 1e-4f && !clip.tracks.empty()) (allTimes.empty() ? still : rig->clips).push_back(std::move(clip));
+  }
+  if (rig->clips.empty()) rig->clips = std::move(still);
+  if (rig->clips.empty()) return nullptr;
+  return rig;
+}
+
 // The scene's meshes into `out`; the scene freed.
-bool fbxScene(ufbx_scene* scene, const ufbx_error& err, Model& out, std::string& error) {
+bool fbxScene(ufbx_scene* scene, const ufbx_error& err, Model& out, std::string& error, bool animation) {
   if (!scene) {
     error = err.type == UFBX_ERROR_CANCELLED
                 ? kCancelled
@@ -271,6 +412,9 @@ bool fbxScene(ufbx_scene* scene, const ufbx_error& err, Model& out, std::string&
   }
   out.materials = static_cast<int>(scene->materials.count);
   out.metric = true;
+  std::vector<int> rigIndex;
+  if (animation) out.rig = fbxRig(scene, rigIndex);
+  Rig* rig = out.rig.get();
   std::vector<uint32_t> tri;
   for (size_t i = 0; i < scene->nodes.count; ++i) {
     const ufbx_node* node = scene->nodes.data[i];
@@ -290,6 +434,15 @@ bool fbxScene(ufbx_scene* scene, const ufbx_error& err, Model& out, std::string&
     const bool normals = mesh->vertex_normal.exists;
     tri.resize(mesh->max_face_triangles * 3);
     for (size_t f = 0; f < mesh->faces.count; ++f) {
+      // The face's sides, as the file has them (then cut into triangles).
+      const ufbx_face face = mesh->faces.data[f];
+      if (face.num_indices >= 3) {
+        for (uint32_t k = 0; k < face.num_indices; ++k) {
+          const uint32_t a = mesh->vertex_indices.data[face.index_begin + k];
+          const uint32_t b = mesh->vertex_indices.data[face.index_begin + (k + 1) % face.num_indices];
+          if (a != b) sm.edges.push_back(a), sm.edges.push_back(b);
+        }
+      }
       const uint32_t n = ufbx_triangulate_face(tri.data(), tri.size(), mesh, mesh->faces.data[f]);
       for (uint32_t t = 0; t < n; ++t) {
         uint32_t c[3] = {tri[t * 3], tri[t * 3 + 1], tri[t * 3 + 2]};
@@ -305,22 +458,66 @@ bool fbxScene(ufbx_scene* scene, const ufbx_error& err, Model& out, std::string&
         }
       }
     }
+    if (rig && !sm.indices.empty()) {
+      // What its vertices follow: its skin's bones, or the node it hangs on.
+      // (A slot's matrix maps the rest pose's world to the posed one.)
+      const glm::mat4 restInv = glm::inverse(toGlm(m));
+      const size_t nv = sm.positions.size();
+      sm.skinSlots.assign(nv, glm::u16vec4(0));
+      sm.skinWeights.assign(nv, glm::vec4(0.0f));
+      const ufbx_skin_deformer* skin = mesh->skin_deformers.count ? mesh->skin_deformers.data[0] : nullptr;
+      bool skinned = false;
+      if (skin && skin->clusters.count && skin->vertices.count >= nv && rig->slots.size() + skin->clusters.count < 65535) {
+        const uint16_t first = static_cast<uint16_t>(rig->slots.size());
+        for (size_t c = 0; c < skin->clusters.count; ++c) {
+          const ufbx_skin_cluster* cl = skin->clusters.data[c];
+          AnimSlot s;
+          s.node = cl->bone_node ? rigIndex[cl->bone_node->typed_id] : -1;
+          s.bind = toGlm(cl->geometry_to_bone) * restInv;
+          rig->slots.push_back(s);
+        }
+        for (size_t v = 0; v < nv; ++v) {
+          const ufbx_skin_vertex& sv = skin->vertices.data[v];
+          glm::vec4 w(0.0f);
+          glm::u16vec4 s(0);
+          // (ufbx keeps each vertex's weights heaviest first)
+          for (uint32_t k = 0; k < sv.num_weights && k < 4; ++k) {
+            const ufbx_skin_weight& sw = skin->weights.data[sv.weight_begin + k];
+            s[k] = static_cast<uint16_t>(first + sw.cluster_index);
+            w[k] = static_cast<float>(sw.weight);
+          }
+          const float sum = w.x + w.y + w.z + w.w;
+          sm.skinSlots[v] = s;
+          sm.skinWeights[v] = sum > 1e-6f ? w / sum : glm::vec4(0.0f);  // (unweighted: stays put)
+        }
+        skinned = true;
+      }
+      if (!skinned && rig->slots.size() < 65535) {
+        AnimSlot s;
+        s.node = rigIndex[node->typed_id];
+        s.bind = toGlm(node->geometry_to_node) * restInv;
+        const uint16_t slot = static_cast<uint16_t>(rig->slots.size());
+        rig->slots.push_back(s);
+        sm.skinSlots.assign(nv, glm::u16vec4(slot, 0, 0, 0));
+        sm.skinWeights.assign(nv, glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
+      }
+    }
     if (!sm.indices.empty()) out.meshes.push_back(std::move(sm));
   }
   ufbx_free_scene(scene);
   return true;
 }
 
-bool loadFbx(const std::string& s, Model& out, std::string& error, const CancelFn& cancel) {
-  const ufbx_load_opts opts = fbxOptions(cancel);
+bool loadFbx(const std::string& s, Model& out, std::string& error, const CancelFn& cancel, bool animation) {
+  const ufbx_load_opts opts = fbxOptions(cancel, animation);
   ufbx_error err;
-  return fbxScene(ufbx_load_memory(s.data(), s.size(), &opts, &err), err, out, error);
+  return fbxScene(ufbx_load_memory(s.data(), s.size(), &opts, &err), err, out, error, animation);
 }
 
-bool loadFbxFile(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel) {
-  const ufbx_load_opts opts = fbxOptions(cancel);
+bool loadFbxFile(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel, bool animation) {
+  const ufbx_load_opts opts = fbxOptions(cancel, animation);
   ufbx_error err;
-  return fbxScene(ufbx_load_file_len(utf8Path.data(), utf8Path.size(), &opts, &err), err, out, error);
+  return fbxScene(ufbx_load_file_len(utf8Path.data(), utf8Path.size(), &opts, &err), err, out, error, animation);
 }
 
 // --- glTF / GLB through cgltf: files opened with wide paths (non-ASCII
@@ -339,7 +536,98 @@ cgltf_result gltfRead(const cgltf_memory_options*, const cgltf_file_options*, co
 
 void gltfRelease(const cgltf_memory_options*, const cgltf_file_options*, void* data) { std::free(data); }
 
-void gltfNode(const cgltf_node* node, Model& out, int& draco) {
+// The file's node tree and animations; `index`: a node's place in data->nodes
+// -> its place in the rig (parents first). Null when nothing moves.
+std::shared_ptr<Rig> gltfRig(const cgltf_data* data, std::vector<int>& index) {
+  if (data->animations_count == 0 || data->nodes_count == 0) return nullptr;
+  auto rig = std::make_shared<Rig>();
+  const size_t n = data->nodes_count;
+  std::vector<int> depth(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    for (const cgltf_node* p = data->nodes[i].parent; p && depth[i] < 1000; p = p->parent) ++depth[i];
+  }
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return depth[a] < depth[b]; });
+  index.assign(n, -1);
+  for (size_t i : order) {
+    const cgltf_node& nd = data->nodes[i];
+    index[i] = static_cast<int>(rig->nodes.size());
+    AnimNode an;
+    an.name = nd.name ? nd.name : "";
+    an.parent = nd.parent ? index[cgltf_node_index(data, nd.parent)] : -1;
+    if (nd.has_matrix) {
+      const glm::mat4 m = glm::make_mat4(nd.matrix);
+      an.t = glm::vec3(m[3]);
+      an.s = glm::vec3(glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])));
+      glm::mat3 r(glm::vec3(m[0]) / std::max(an.s.x, 1e-20f), glm::vec3(m[1]) / std::max(an.s.y, 1e-20f),
+                  glm::vec3(m[2]) / std::max(an.s.z, 1e-20f));
+      an.r = glm::quat_cast(r);
+    } else {
+      if (nd.has_translation) an.t = glm::vec3(nd.translation[0], nd.translation[1], nd.translation[2]);
+      if (nd.has_rotation) an.r = glm::quat(nd.rotation[3], nd.rotation[0], nd.rotation[1], nd.rotation[2]);
+      if (nd.has_scale) an.s = glm::vec3(nd.scale[0], nd.scale[1], nd.scale[2]);
+    }
+    rig->nodes.push_back(std::move(an));
+  }
+  for (size_t ai = 0; ai < data->animations_count; ++ai) {
+    const cgltf_animation& a = data->animations[ai];
+    AnimClip clip;
+    clip.name = a.name && *a.name ? a.name : "Animation " + std::to_string(ai + 1);
+    std::vector<int> trackOf(n, -1);
+    for (size_t ci = 0; ci < a.channels_count; ++ci) {
+      const cgltf_animation_channel& ch = a.channels[ci];
+      if (!ch.target_node || !ch.sampler || !ch.sampler->input || !ch.sampler->output) continue;
+      const int comps = ch.target_path == cgltf_animation_path_type_rotation ? 4
+                        : ch.target_path == cgltf_animation_path_type_translation ||
+                                ch.target_path == cgltf_animation_path_type_scale
+                            ? 3
+                            : 0;
+      if (!comps) continue;  // (morph weights: not shown)
+      const size_t ni = cgltf_node_index(data, ch.target_node);
+      if (ni >= n) continue;
+      if (trackOf[ni] < 0) {
+        trackOf[ni] = static_cast<int>(clip.tracks.size());
+        clip.tracks.emplace_back();
+        clip.tracks.back().node = index[ni];
+      }
+      AnimTrack& tr = clip.tracks[trackOf[ni]];
+      const cgltf_accessor* in = ch.sampler->input;
+      const cgltf_accessor* outA = ch.sampler->output;
+      const bool cubic = ch.sampler->interpolation == cgltf_interpolation_type_cubic_spline;
+      const bool step = ch.sampler->interpolation == cgltf_interpolation_type_step;
+      std::vector<float> times(in->count);
+      for (size_t k = 0; k < in->count; ++k) cgltf_accessor_read_float(in, k, &times[k], 1);
+      for (size_t k = 0; k < times.size(); ++k) {
+        float v[4] = {0, 0, 0, 1};
+        // (a cubic spline keeps in-tangent, value, out-tangent: the value is the middle one)
+        const size_t at = cubic ? k * 3 + 1 : k;
+        if (at >= outA->count) break;
+        cgltf_accessor_read_float(outA, at, v, comps);
+        clip.keyTimes.push_back(times[k]);
+        if (comps == 4) {
+          tr.rTimes.push_back(times[k]);
+          tr.rValues.push_back(glm::normalize(glm::quat(v[3], v[0], v[1], v[2])));
+          tr.rStep = step;
+        } else if (ch.target_path == cgltf_animation_path_type_translation) {
+          tr.tTimes.push_back(times[k]);
+          tr.tValues.emplace_back(v[0], v[1], v[2]);
+          tr.tStep = step;
+        } else {
+          tr.sTimes.push_back(times[k]);
+          tr.sValues.emplace_back(v[0], v[1], v[2]);
+          tr.sStep = step;
+        }
+      }
+    }
+    finishClip(clip);
+    if (clip.duration > 1e-4f && !clip.tracks.empty()) rig->clips.push_back(std::move(clip));
+  }
+  if (rig->clips.empty()) return nullptr;
+  return rig;
+}
+
+void gltfNode(const cgltf_data* data, const cgltf_node* node, Model& out, int& draco, const std::vector<int>& rigIndex) {
   if (node->mesh) {
     float w[16];
     cgltf_node_transform_world(node, w);
@@ -350,6 +638,35 @@ void gltfNode(const cgltf_node* node, Model& out, int& draco) {
     sm.name = node->name ? node->name : (node->mesh->name ? node->mesh->name : "");
     bool allNormals = true;
     std::vector<glm::vec3> normals;
+    // Animated: the slots its vertices follow — its skin's joints, or its node.
+    Rig* rig = out.rig.get();
+    uint16_t firstSlot = 0;
+    bool skinned = false;
+    if (rig) {
+      const glm::mat4 restInv = glm::inverse(world);
+      const cgltf_skin* skin = node->skin;
+      firstSlot = static_cast<uint16_t>(std::min<size_t>(rig->slots.size(), 65535));
+      if (skin && skin->joints_count && rig->slots.size() + skin->joints_count < 65535) {
+        for (size_t j = 0; j < skin->joints_count; ++j) {
+          glm::mat4 ibm(1.0f);
+          if (skin->inverse_bind_matrices) cgltf_accessor_read_float(skin->inverse_bind_matrices, j, &ibm[0][0], 16);
+          AnimSlot s;
+          const size_t ji = cgltf_node_index(data, skin->joints[j]);
+          s.node = ji < rigIndex.size() ? rigIndex[ji] : -1;
+          s.bind = ibm * restInv;
+          rig->slots.push_back(s);
+        }
+        skinned = true;
+      } else if (rig->slots.size() < 65535) {
+        AnimSlot s;
+        const size_t ni = cgltf_node_index(data, node);
+        s.node = ni < rigIndex.size() ? rigIndex[ni] : -1;
+        s.bind = restInv;
+        rig->slots.push_back(s);
+      } else {
+        rig = nullptr;
+      }
+    }
     for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
       const cgltf_primitive& prim = node->mesh->primitives[pi];
       if (prim.has_draco_mesh_compression) {
@@ -361,6 +678,31 @@ void gltfNode(const cgltf_node* node, Model& out, int& draco) {
       if (!pa || (!pa->buffer_view && !pa->is_sparse)) continue;
       const cgltf_accessor* na = cgltf_find_accessor(&prim, cgltf_attribute_type_normal, 0);
       const uint32_t base = static_cast<uint32_t>(sm.positions.size());
+      if (rig) {
+        const cgltf_accessor* ja = skinned ? cgltf_find_accessor(&prim, cgltf_attribute_type_joints, 0) : nullptr;
+        const cgltf_accessor* wa = skinned ? cgltf_find_accessor(&prim, cgltf_attribute_type_weights, 0) : nullptr;
+        const size_t joints = skinned ? node->skin->joints_count : 0;
+        for (cgltf_size v = 0; v < pa->count; ++v) {
+          glm::u16vec4 s(firstSlot, 0, 0, 0);
+          glm::vec4 wt(1.0f, 0.0f, 0.0f, 0.0f);
+          if (ja && wa) {
+            cgltf_uint j[4] = {0, 0, 0, 0};
+            float f[4] = {0, 0, 0, 0};
+            cgltf_accessor_read_uint(ja, v, j, 4);
+            cgltf_accessor_read_float(wa, v, f, 4);
+            for (int k = 0; k < 4; ++k) {
+              s[k] = static_cast<uint16_t>(firstSlot + (j[k] < joints ? j[k] : 0));
+              wt[k] = j[k] < joints ? f[k] : 0.0f;
+            }
+            const float sum = wt.x + wt.y + wt.z + wt.w;
+            wt = sum > 1e-6f ? wt / sum : glm::vec4(0.0f);
+          } else if (skinned) {
+            wt = glm::vec4(0.0f);  // (a primitive without weights: stays put)
+          }
+          sm.skinSlots.push_back(s);
+          sm.skinWeights.push_back(wt);
+        }
+      }
       for (cgltf_size v = 0; v < pa->count; ++v) {
         float p[3] = {0, 0, 0};
         cgltf_accessor_read_float(pa, v, p, 3);
@@ -394,12 +736,13 @@ void gltfNode(const cgltf_node* node, Model& out, int& draco) {
     }
     if (!sm.indices.empty()) out.meshes.push_back(std::move(sm));
   }
-  for (cgltf_size i = 0; i < node->children_count; ++i) gltfNode(node->children[i], out, draco);
+  for (cgltf_size i = 0; i < node->children_count; ++i) gltfNode(data, node->children[i], out, draco, rigIndex);
 }
 
 // `path` locates external buffers (.bin); empty — only embedded ones (GLB,
 // data: URIs) can be read.
-bool loadGltf(const std::string& bytes, const std::filesystem::path& path, Model& out, std::string& error) {
+bool loadGltf(const std::string& bytes, const std::filesystem::path& path, Model& out, std::string& error,
+              bool animation) {
   cgltf_options opts = {};
   opts.file.read = gltfRead;
   opts.file.release = gltfRelease;
@@ -416,12 +759,14 @@ bool loadGltf(const std::string& bytes, const std::filesystem::path& path, Model
   out.materials = static_cast<int>(data->materials_count);
   out.metric = true;
   int draco = 0;
+  std::vector<int> rigIndex;
+  if (animation) out.rig = gltfRig(data, rigIndex);
   const cgltf_scene* scene = data->scene ? data->scene : (data->scenes_count ? &data->scenes[0] : nullptr);
   if (scene) {
-    for (cgltf_size i = 0; i < scene->nodes_count; ++i) gltfNode(scene->nodes[i], out, draco);
+    for (cgltf_size i = 0; i < scene->nodes_count; ++i) gltfNode(data, scene->nodes[i], out, draco, rigIndex);
   } else {
     for (cgltf_size i = 0; i < data->nodes_count; ++i) {
-      if (!data->nodes[i].parent) gltfNode(&data->nodes[i], out, draco);
+      if (!data->nodes[i].parent) gltfNode(data, &data->nodes[i], out, draco, rigIndex);
     }
   }
   cgltf_free(data);
@@ -482,7 +827,8 @@ size_t Model::vertexCount() const {
 }
 
 bool isModelExtension(const std::string& e) {
-  return e == ".obj" || e == ".fbx" || e == ".gltf" || e == ".glb" || e == ".stl";
+  return e == ".obj" || e == ".fbx" || e == ".gltf" || e == ".glb" || e == ".stl" || e == ".ply" ||
+         e == ".3mf" || e == ".dae" || e == ".3ds" || e == ".amf" || e == ".off" || e == ".step" || e == ".stp";
 }
 
 namespace {
@@ -520,11 +866,12 @@ bool fitsInMemory(uint64_t fileBytes) {
 }
 }  // namespace
 
-static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel);
+static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel,
+                               bool animation);
 
-bool loadModel(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel) {
+bool loadModel(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel, bool animation) {
   try {
-    return loadModelUnchecked(utf8Path, out, error, cancel);
+    return loadModelUnchecked(utf8Path, out, error, cancel, animation);
   } catch (const std::bad_alloc&) {
     out = Model();
     error = "Not enough memory to open this file.";
@@ -532,7 +879,8 @@ bool loadModel(const std::string& utf8Path, Model& out, std::string& error, cons
   }
 }
 
-static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel) {
+static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::string& error, const CancelFn& cancel,
+                               bool animation) {
   out = Model();
   const std::filesystem::path path = std::filesystem::u8path(utf8Path);
   {
@@ -549,21 +897,21 @@ static bool loadModelUnchecked(const std::string& utf8Path, Model& out, std::str
       error = "Couldn't read the file.";
       return false;
     }
-    return loadFbxFile(utf8Path, out, error, cancel) && checkModel(out, error);
+    return loadFbxFile(utf8Path, out, error, cancel, animation) && checkModel(out, error);
   }
   std::string data;
   if (!readFile(path, data)) {
     error = "Couldn't read the file.";
     return false;
   }
-  return loadModelFromMemory(data, lowerExt(path), out, error, path, cancel);
+  return loadModelFromMemory(data, lowerExt(path), out, error, path, cancel, animation);
 }
 
 bool loadModelFromMemory(const std::string& data, const std::string& ext, Model& out, std::string& error,
-                         const std::filesystem::path& sourcePath, const CancelFn& cancel) {
+                         const std::filesystem::path& sourcePath, const CancelFn& cancel, bool animation) {
   out = Model();
   if (ext == ".gltf" || ext == ".glb") {
-    if (!loadGltf(data, sourcePath, out, error)) return false;
+    if (!loadGltf(data, sourcePath, out, error, animation)) return false;
   } else if (ext == ".obj") {
     if (!loadObj(data, out, cancel)) {
       error = kCancelled;
@@ -575,7 +923,21 @@ bool loadModelFromMemory(const std::string& data, const std::string& ext, Model&
       return false;
     }
   } else if (ext == ".fbx") {
-    if (!loadFbx(data, out, error, cancel)) return false;
+    if (!loadFbx(data, out, error, cancel, animation)) return false;
+  } else if (ext == ".ply") {
+    if (!loadPly(data, out, error, cancel)) return false;
+  } else if (ext == ".off") {
+    if (!loadOff(data, out, error, cancel)) return false;
+  } else if (ext == ".3ds") {
+    if (!load3ds(data, out, error, cancel)) return false;
+  } else if (ext == ".3mf") {
+    if (!load3mf(data, out, error, cancel)) return false;
+  } else if (ext == ".amf") {
+    if (!loadAmf(data, out, error, cancel)) return false;
+  } else if (ext == ".step" || ext == ".stp") {
+    if (!loadStep(data, out, error, cancel)) return false;
+  } else if (ext == ".dae") {
+    if (!loadDae(data, out, error, cancel)) return false;
   } else {
     error = "Unsupported format.";
     return false;
@@ -583,7 +945,7 @@ bool loadModelFromMemory(const std::string& data, const std::string& ext, Model&
   return checkModel(out, error);
 }
 
-RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg) {
+RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg, bool withEdges) {
   RenderMesh rm;
   rm.min = glm::vec3(FLT_MAX);
   rm.max = glm::vec3(-FLT_MAX);
@@ -592,7 +954,12 @@ RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg) {
   rm.indices.reserve(corners);
   rm.vertices.reserve(corners * 6 / 2);
   std::vector<uint32_t> head, next;
+  // Animated: each vertex carries its position's slots (a mesh without them: weight 0, stays put).
+  const bool skinned = model.rig && !model.rig->empty() &&
+                       std::any_of(model.meshes.begin(), model.meshes.end(),
+                                   [](const SubMesh& m) { return !m.skinSlots.empty(); });
   for (const SubMesh& m : model.meshes) {
+    const bool hasSkin = skinned && m.skinSlots.size() == m.positions.size() && m.skinWeights.size() == m.positions.size();
     const std::vector<glm::vec3> computed =
         m.cornerNormals.size() == m.indices.size() ? std::vector<glm::vec3>() : smoothCornerNormals(m, smoothAngleDeg);
     const std::vector<glm::vec3>& normals = computed.empty() ? m.cornerNormals : computed;
@@ -623,6 +990,12 @@ RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg) {
         head[p] = found;
         const glm::vec3& pos = m.positions[p];
         rm.vertices.insert(rm.vertices.end(), {pos.x, pos.y, pos.z, n.x, n.y, n.z});
+        if (skinned) {
+          const glm::u16vec4 sl = hasSkin ? m.skinSlots[p] : glm::u16vec4(0);
+          const glm::vec4 w = hasSkin ? m.skinWeights[p] : glm::vec4(0.0f);
+          rm.skinSlots.insert(rm.skinSlots.end(), {sl.x, sl.y, sl.z, sl.w});
+          rm.skinWeights.insert(rm.skinWeights.end(), {w.x, w.y, w.z, w.w});
+        }
         part.min = glm::min(part.min, pos);
         part.max = glm::max(part.max, pos);
       }
@@ -630,6 +1003,36 @@ RenderMesh buildRenderMesh(const Model& model, float smoothAngleDeg) {
     }
     part.indexCount = static_cast<uint32_t>(rm.indices.size()) - part.firstIndex;
     if (part.indexCount == 0) continue;
+    // The wireframe: the file's polygon sides (or the triangles' when it has
+    // none), each once — between positions, drawn from a vertex of each.
+    part.firstEdge = static_cast<uint32_t>(rm.edges.size());
+    if (withEdges) {
+      // (sorted and made unique: quicker than a hash set on big meshes)
+      std::vector<uint64_t> keys;
+      const bool polys = !m.edges.empty();
+      keys.reserve(polys ? m.edges.size() / 2 : m.indices.size());
+      auto add = [&](uint32_t a, uint32_t b) {
+        if (a == b || a >= head.size() || b >= head.size() || head[a] == UINT32_MAX || head[b] == UINT32_MAX) return;
+        keys.push_back(a < b ? (uint64_t(a) << 32 | b) : (uint64_t(b) << 32 | a));
+      };
+      if (polys) {
+        for (size_t k = 0; k + 1 < m.edges.size(); k += 2) add(m.edges[k], m.edges[k + 1]);
+      } else {
+        for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+          add(m.indices[t], m.indices[t + 1]);
+          add(m.indices[t + 1], m.indices[t + 2]);
+          add(m.indices[t + 2], m.indices[t]);
+        }
+      }
+      std::sort(keys.begin(), keys.end());
+      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+      rm.edges.reserve(rm.edges.size() + keys.size() * 2);
+      for (uint64_t k : keys) {
+        rm.edges.push_back(base + head[static_cast<uint32_t>(k >> 32)]);
+        rm.edges.push_back(base + head[static_cast<uint32_t>(k)]);
+      }
+    }
+    part.edgeCount = static_cast<uint32_t>(rm.edges.size()) - part.firstEdge;
     rm.min = glm::min(rm.min, part.min);
     rm.max = glm::max(rm.max, part.max);
     rm.parts.push_back(std::move(part));
@@ -692,6 +1095,9 @@ RenderMesh layoutOnTable(std::vector<RenderMesh>& meshes, const std::vector<std:
     part.name = i < names.size() ? names[i] : std::string();
     part.firstIndex = static_cast<uint32_t>(out.indices.size());
     part.indexCount = static_cast<uint32_t>(m.indices.size());
+    part.firstEdge = static_cast<uint32_t>(out.edges.size());
+    part.edgeCount = static_cast<uint32_t>(m.edges.size());
+    for (uint32_t k : m.edges) out.edges.push_back(base + k);
     part.min = m.min + d;
     part.max = m.max + d;
     for (size_t v = 0; v < m.vertices.size(); v += 6) {

@@ -5,12 +5,23 @@
 #include <string>
 
 #include "jobs.h"
+#include "util.h"
 #include "stb/stb_image.h"
 #include "stb/stb_image_write.h"
 
 namespace {
 constexpr size_t kMaxTextures = 600;
 constexpr int kMaxLoadsInFlight = 8;
+
+// Explorer's handler: this model file's bytes -> thumbnail `id` (see thumbRefFile).
+void linkRef(const std::filesystem::path& data, int64_t id, const std::filesystem::path& source) {
+  const uint64_t fp = fileFingerprint(source);
+  if (!fp) return;
+  const std::filesystem::path ref = thumbRefFile(data, fp);
+  std::error_code ec;
+  std::filesystem::create_directories(ref.parent_path(), ec);
+  std::ofstream(ref, std::ios::binary | std::ios::trunc) << id;
+}
 
 void appendBytes(void* ctx, void* data, int size) {
   auto* out = static_cast<std::string*>(ctx);
@@ -75,6 +86,7 @@ GLuint ThumbCache::get(int64_t id) {
           auto it = entries_.find(id);
           if (it == entries_.end()) return;
           it->second.loading = false;
+          if (it->second.tex) return;  // (put() gave it a picture meanwhile: that one is newer)
           if (rgba.empty()) {
             it->second.failed = true;
             if (onMissing) onMissing(id);
@@ -87,16 +99,19 @@ GLuint ThumbCache::get(int64_t id) {
   return 0;
 }
 
-void ThumbCache::put(int64_t id, std::vector<uint8_t> rgba) {
+void ThumbCache::put(int64_t id, std::vector<uint8_t> rgba, std::filesystem::path source) {
   Entry& e = entries_[id];
   if (e.tex) glDeleteTextures(1, &e.tex);
   e.tex = upload(rgba.data(), kSize, kSize);
   e.failed = false;
   e.lastUsed = frame_;
   const std::filesystem::path path = file(id);
-  jobs_.run([path, rgba = std::move(rgba)] {
+  jobs_.run([id, path, source = std::move(source), rgba = std::move(rgba)] {
+    double t = profileNowMs();
     std::string png;
     stbi_write_png_to_func(appendBytes, &png, kSize, kSize, 4, rgba.data(), kSize * 4);
+    profileRecord("png", id, profileNowMs() - t, static_cast<int64_t>(png.size()));
+    t = profileNowMs();
     std::filesystem::path tmp = path;
     tmp += L".tmp";
     {
@@ -105,6 +120,26 @@ void ThumbCache::put(int64_t id, std::vector<uint8_t> rgba) {
     }
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
+    profileRecord("write", id, profileNowMs() - t);
+    t = profileNowMs();
+    if (!ec && !source.empty()) linkRef(path.parent_path().parent_path(), id, source);
+    profileRecord("link", id, profileNowMs() - t);
+  });
+}
+
+void ThumbCache::linkForExplorer(std::vector<std::pair<int64_t, std::filesystem::path>> files,
+                                 std::function<void()> done) {
+  std::weak_ptr<int> gen = generation_;
+  const std::filesystem::path dir = dir_;
+  jobs_.run([this, dir, gen, files = std::move(files), done = std::move(done)] {
+    for (const auto& [id, source] : files) {
+      if (gen.expired()) return;  // (cleared meanwhile: made again with the pictures)
+      std::error_code ec;
+      if (std::filesystem::exists(dir / (std::to_string(id) + ".png"), ec)) linkRef(dir.parent_path(), id, source);
+    }
+    jobs_.post([gen, done] {
+      if (!gen.expired()) done();
+    });
   });
 }
 
@@ -130,6 +165,7 @@ void ThumbCache::clearAll() {
   for (const auto& f : std::filesystem::directory_iterator(dir_, ec)) {
     if (f.path().extension() == L".png") std::filesystem::remove(f.path(), ec);
   }
+  std::filesystem::remove_all(dir_ / L"byfile", ec);  // (made again with the pictures)
 }
 
 void ThumbCache::endFrame() {

@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
+#include <mutex>
+#include <string>
 
 std::wstring toWide(const std::string& s) {
   if (s.empty()) return {};
@@ -117,15 +120,20 @@ std::filesystem::path g_dataDir;
 
 void setDataDir(const std::filesystem::path& dir) { g_dataDir = dir; }
 
+std::filesystem::path defaultDataDir() {
+  std::filesystem::path out;
+  wchar_t* local = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+    out = std::filesystem::path(local) / L"CreativeCell";
+  }
+  CoTaskMemFree(local);
+  return out;
+}
+
 const std::filesystem::path& dataDir() {
   if (g_dataDir.empty()) {
-    wchar_t* local = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
-      g_dataDir = std::filesystem::path(local) / L"CreativeCell";
-    } else {
-      g_dataDir = exeDir() / L"data";
-    }
-    CoTaskMemFree(local);
+    g_dataDir = defaultDataDir();
+    if (g_dataDir.empty()) g_dataDir = exeDir() / L"data";
   }
   std::error_code ec;
   std::filesystem::create_directories(g_dataDir, ec);
@@ -167,4 +175,77 @@ bool moveToRecycleBin(const std::vector<std::string>& paths) {
   op.pFrom = list.c_str();
   op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
   return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+}
+
+namespace {
+// FNV-1a, 64 bit.
+void fnv(uint64_t& h, const void* data, size_t n) {
+  const auto* p = static_cast<const unsigned char*>(data);
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+}
+}  // namespace
+
+uint64_t contentFingerprint(uint64_t size, const void* head, size_t headLen, const void* tail, size_t tailLen) {
+  uint64_t h = 14695981039346656037ull;
+  unsigned char sz[8];
+  for (int i = 0; i < 8; ++i) sz[i] = static_cast<unsigned char>(size >> (8 * i));
+  fnv(h, sz, 8);
+  fnv(h, head, headLen);
+  fnv(h, tail, tailLen);
+  return h ? h : 1;  // (0 means "none")
+}
+
+uint64_t fileFingerprint(const std::filesystem::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return 0;
+  f.seekg(0, std::ios::end);
+  const std::streamoff end = f.tellg();
+  if (end < 0) return 0;
+  const uint64_t size = static_cast<uint64_t>(end);
+  const size_t n = static_cast<size_t>(std::min<uint64_t>(size, kFingerprintSpan));
+  std::string head(n, '\0'), tail(n, '\0');
+  f.seekg(0);
+  f.read(head.data(), static_cast<std::streamsize>(n));
+  f.seekg(static_cast<std::streamoff>(size - n));
+  f.read(tail.data(), static_cast<std::streamsize>(n));
+  if (!f) return 0;
+  return contentFingerprint(size, head.data(), n, tail.data(), n);
+}
+
+std::filesystem::path thumbRefFile(const std::filesystem::path& data, uint64_t fingerprint) {
+  char name[17];
+  std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(fingerprint));
+  return data / L"thumbs" / L"byfile" / name;
+}
+
+bool profiling() {
+  static const bool on = [] {
+    wchar_t v[8] = {};
+    return GetEnvironmentVariableW(L"CC_PROFILE", v, 8) > 0 && v[0] == L'1';
+  }();
+  return on;
+}
+
+double profileNowMs() {
+  static const auto start = std::chrono::steady_clock::now();
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+void profileRecord(const char* step, int64_t id, double ms, int64_t bytes) {
+  if (!profiling()) return;
+  static std::mutex m;
+  static std::ofstream f;
+  std::lock_guard<std::mutex> lock(m);
+  if (!f.is_open()) {
+    f.open(dataDir() / L"thumb_profile.csv", std::ios::binary | std::ios::trunc);
+    f << "t_ms,step,id,ms,bytes\n";
+  }
+  char line[160];
+  std::snprintf(line, sizeof line, "%.1f,%s,%lld,%.3f,%lld\n", profileNowMs(), step, static_cast<long long>(id), ms,
+                static_cast<long long>(bytes));
+  f << line;
+  f.flush();
 }

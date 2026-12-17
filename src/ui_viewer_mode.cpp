@@ -336,10 +336,11 @@ void App::viewerModeFrame(float top) {
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_PageUp)) stepSibling(-1);
     if (ImGui::IsKeyPressed(ImGuiKey_F, false)) frameViewer();
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) viewer_.grid = !viewer_.grid, uiStateDirtyAt_ = ImGui::GetTime();
-    const ImGuiKey shadeKeys[5] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5};
-    for (int i = 0; i < 5; ++i) {
+    const ImGuiKey shadeKeys[3] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3};
+    const Shading shadeModes[3] = {Shading::Solid, Shading::SolidWire, Shading::Render};
+    for (int i = 0; i < 3; ++i) {
       if (ImGui::IsKeyPressed(shadeKeys[i], false) && !ImGui::GetIO().KeyCtrl) {
-        viewer_.shading = static_cast<Shading>(i);
+        viewer_.shading = shadeModes[i];
         uiStateDirtyAt_ = ImGui::GetTime();
       }
     }
@@ -387,6 +388,18 @@ void App::drawViewerModeBar(ImVec2 pos, ImVec2 size) {
   const Asset* inLib = lib_.findByPath(viewer_.path);
   const bool inLibrary = inLib && !inLib->hidden;
   if (inLibrary) {
+    // Right of it: to the model in the library (selected, scrolled to).
+    rx -= b + px(8);
+    ImGui::SetCursorScreenPos(ImVec2(rx, cy - b * 0.5f));
+    if (iconButton("##goToLibrary", Icon::External, b, false, "Go to it in the library")) {
+      const int64_t id = inLib->id;
+      activateTab(-1);
+      source_ = Source{};  // (All Models, nothing filtered out: it's in sight)
+      search_[0] = 0;
+      format_.clear();
+      selectOnly(id);
+      scrollToFocus_ = true;
+    }
     const char* label = "In Library";
     const float w = fonts.sans->CalcTextSizeA(textSize(), FLT_MAX, 0, label).x + px(44);
     rx -= w + px(8);

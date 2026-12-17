@@ -70,12 +70,22 @@ VIAddVersionKey "LegalCopyright" "${APP_PUBLISHER}"
   !insertmacro ${MACRO} ".gltf"
   !insertmacro ${MACRO} ".glb"
   !insertmacro ${MACRO} ".stl"
+  !insertmacro ${MACRO} ".step"
+  !insertmacro ${MACRO} ".stp"
+  !insertmacro ${MACRO} ".3mf"
+  !insertmacro ${MACRO} ".ply"
+  !insertmacro ${MACRO} ".dae"
+  !insertmacro ${MACRO} ".3ds"
+  !insertmacro ${MACRO} ".amf"
+  !insertmacro ${MACRO} ".off"
 !macroend
 
 !macro RegisterExt EXT
   WriteRegStr HKLM "Software\Classes\${EXT}\OpenWithProgids" "${PROG_ID}" ""
   WriteRegStr HKLM "Software\Classes\Applications\${APP_EXE}\SupportedTypes" "${EXT}" ""
-  WriteRegStr HKLM "Software\Classes\${EXT}\ShellEx\${THUMB_SHELLEX}" "" "${THUMB_CLSID}"
+  !if "${EXT}" != ".3mf"  ; (Windows and the slicers draw these)
+    WriteRegStr HKLM "Software\Classes\${EXT}\ShellEx\${THUMB_SHELLEX}" "" "${THUMB_CLSID}"
+  !endif
 !macroend
 
 !macro UnregisterExt EXT

@@ -108,6 +108,10 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   Viewer& v = viewer_;
   v.camera.update(io.DeltaTime);
   if (v.turntable && v.mesh.valid()) v.camera.orbit(-io.DeltaTime * 60.0f, 0.0f);
+  updateViewerAnim(io.DeltaTime);
+  // An animated model: the timeline along the bottom; the overlays keep above it.
+  const float timelineH = viewerAnimated() ? px(64) : 0.0f;
+  const float bottom = end.y - timelineH;
 
   // Input over the whole view (the overlays are drawn later and win).
   ImGui::SetCursorScreenPos(pos);
@@ -144,9 +148,13 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   // heavy model costs nothing.
   const glm::mat4 viewM = v.camera.viewMatrix();
   std::vector<float> sig(glm::value_ptr(viewM), glm::value_ptr(viewM) + 16);
+  // The solid views' matcap (0: Clay, or the picked one can't be read).
+  const bool solidView = v.shading == Shading::Solid || v.shading == Shading::SolidWire;
+  const GLuint matcapTex = solidView && matcaps_ ? matcaps_->texture(v.matcap) : 0;
+  sig.push_back(matcapTex ? static_cast<float>(matcaps_->textureSerial(v.matcap) % 1000000) : -1.0f);
   for (float f : {static_cast<float>(w), static_cast<float>(h), static_cast<float>(v.shading), v.grid ? 1.0f : 0.0f,
                   v.ao ? 1.0f : 0.0f, static_cast<float>(v.hoverPart), static_cast<float>(v.soloPart), v.floorY,
-                  v.gridStep, static_cast<float>(v.mesh.serial)}) {
+                  v.gridStep, static_cast<float>(v.mesh.serial), static_cast<float>(v.anim.poseSerial % 1000000)}) {
     sig.push_back(f);
   }
   const bool fresh = sig == v.drawnSig && v.target.texture() && v.target.width() == w && v.target.height() == h;
@@ -164,11 +172,17 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     p.proj = glm::perspective(glm::radians(35.0f), static_cast<float>(w) / h, nearZ, farZ);
     p.shading = v.shading;
     p.ao = v.ao;
+    p.matcap = matcapTex;
     p.grid = v.grid && v.mesh.valid();
     p.floorY = v.floorY;
     p.gridStep = v.gridStep;
     p.highlightPart = v.hoverPart;
     p.soloPart = v.soloPart;
+    if (viewerAnimated() && !v.anim.palette.empty()) {
+      p.palette = v.anim.palette.data();
+      p.paletteSize = static_cast<int>(v.anim.palette.size());
+      p.poseSerial = v.anim.poseSerial;
+    }
     // Render: a lighter floor, so the shadow on it reads.
     p.background = glm::vec3(v.shading == Shading::Render ? 0.15f : 0.043f);
     v.target.bind();
@@ -208,22 +222,23 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), pos.y + px(10)));
   {
     const ImVec2 b0 = ImGui::GetCursorScreenPos();
-    const char* names[] = {"SOLID", "EDGES", "WIRE", "POINTS", "RENDER"};
+    // (Wire and Points are gone from the bar: the renderer still has them.)
+    const char* names[] = {"SOLID", "EDGES", "RENDER"};
+    const Shading modes[] = {Shading::Solid, Shading::SolidWire, Shading::Render};
     // AO: a switch for the solid views (Render always has it).
     const bool aoChip = v.shading == Shading::Solid || v.shading == Shading::SolidWire;
     float total = aoChip ? fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, "AO").x + px(16) + px(9) : 0.0f;
     for (const char* n : names) total += fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, n).x + px(16);
     dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + total + px(3), b0.y + chipH + px(3)),
                       IM_COL32(16, 16, 16, 220), px(7));
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 3; ++i) {
       if (i) ImGui::SameLine(0, 0);
-      if (chip(names[i], static_cast<int>(v.shading) == i, chipH)) {
-        v.shading = static_cast<Shading>(i);
+      if (chip(names[i], v.shading == modes[i], chipH)) {
+        v.shading = modes[i];
         uiStateDirtyAt_ = ImGui::GetTime();
       }
       if (ImGui::IsItemHovered()) {
-        const char* tips[] = {"Solid  (1)", "Solid with edges  (2)", "Wireframe, hidden lines removed  (3)",
-                              "Vertices  (4)", "Render: sun, shadows, ambient occlusion  (5)"};
+        const char* tips[] = {"Solid  (1)", "Solid with edges  (2)", "Render: sun, shadows, ambient occlusion  (3)"};
         tooltip(tips[i]);
       }
     }
@@ -243,7 +258,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   // click shows only it.
   v.hoverPart = -1;
   const float outlinerTop = pos.y + px(10) + chipH + px(10);
-  const float outlinerBottom = end.y - px(12);
+  const float outlinerBottom = bottom - px(12);
   if (v.mesh.parts.size() > 1 && outlinerBottom - outlinerTop > px(40)) {
     const float headH = px(28), rowH = px(24);
     const bool open = !(infoFolded_ & 8);
@@ -302,7 +317,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     const float b = px(28);
     const ImVec2 b0(end.x - px(8) - px(84) * 0.5f - b * 0.5f, pos.y + px(8) + px(84) + px(6));
     // (Full window has no button here: F11, Esc to come back.)
-    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + 3 * b + px(3)),
+    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + 4 * b + px(3)),
                       IM_COL32(16, 16, 16, 220), px(7));
     int slot = 0;
     auto next = [&]() { ImGui::SetCursorScreenPos(ImVec2(b0.x, b0.y + b * slot++)); };
@@ -317,6 +332,28 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     }
     next();
     if (iconButton("##turn", Icon::Refresh, b, v.turntable, "Turntable")) v.turntable = !v.turntable;
+    next();
+    {
+      // The up axis: "Y" (as the file says) or "Z" (CAD, most STL), lit when Z.
+      const ImVec2 p = ImGui::GetCursorScreenPos();
+      if (ImGui::InvisibleButton("##upAxis", ImVec2(b, b))) setViewerZUp(!v.zUp);
+      const bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+      if (v.zUp || hov || held) {
+        dl->AddRectFilled(p, ImVec2(p.x + b, p.y + b), v.zUp || held ? col::bg4 : col::bg3, px(5));
+      }
+      const char* label = v.zUp ? "Z" : "Y";
+      const float fs = px(13);
+      const ImVec2 ts = fonts.sansBold->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+      // The letter with a small arrow up over it.
+      const ImU32 c = v.zUp || hov ? col::text : col::text2;
+      const float cx = p.x + b * 0.5f, ty = p.y + b * 0.5f - ts.y * 0.5f + px(4);
+      dl->AddText(fonts.sansBold, fs, ImVec2(cx - ts.x * 0.5f, ty), c, label);
+      const float ay = p.y + px(4);
+      dl->AddLine(ImVec2(cx, ay), ImVec2(cx, ay + px(4)), c, px(1.3f));
+      dl->AddLine(ImVec2(cx - px(3), ay + px(3)), ImVec2(cx, ay), c, px(1.3f));
+      dl->AddLine(ImVec2(cx + px(3), ay + px(3)), ImVec2(cx, ay), c, px(1.3f));
+      if (hov) tooltip(v.zUp ? "Up axis: Z  (click: Y up)" : "Up axis: Y  (click: Z up)");
+    }
   }
   // Size of the grid cell and the triangle count, bottom right.
   {
@@ -335,17 +372,18 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
                formatLength(s.size.z, s.metric) + "   " + meta;
       }
       const ImVec2 ms = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, meta.c_str());
-      dl->AddText(fonts.mono, fs, ImVec2(pos.x + px(12), end.y - ms.y - px(12)), col::text3, meta.c_str());
+      dl->AddText(fonts.mono, fs, ImVec2(pos.x + px(12), bottom - ms.y - px(12)), col::text3, meta.c_str());
     } else {
       std::snprintf(buf, sizeof buf, "%s tris   grid %s",
                     formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str(),
                     formatLength(v.gridStep, metric).c_str());
     }
     const ImVec2 ts = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, buf);
-    dl->AddText(fonts.mono, fs, ImVec2(end.x - ts.x - px(12), end.y - ts.y - px(12)), col::text3, buf);
+    dl->AddText(fonts.mono, fs, ImVec2(end.x - ts.x - px(12), bottom - ts.y - px(12)), col::text3, buf);
   }
   const float cube = px(84);
   navCube("##cube", ImVec2(end.x - cube - px(8), pos.y + px(8)), cube, v.camera.viewMatrix(), v.camera);
+  if (timelineH > 0.0f) drawTimeline(ImVec2(pos.x, bottom), size.x);
 }
 
 void App::drawAssetInfo(const Asset& a) {
@@ -399,18 +437,18 @@ void App::drawAssetInfo(const Asset& a) {
     if (iconButton("##more", Icon::Dots, px(30), false, "More")) ImGui::OpenPopup("##moreMenu");
   }
   if (ImGui::BeginPopup("##moreMenu")) {
-    if (ImGui::MenuItem("Copy Path", "Ctrl+C")) ImGui::SetClipboardText(a.path.c_str());
-    if (ImGui::BeginMenu("Add to Collection")) {
+    if (menuItem("Copy Path", Icon::Copy, "Ctrl+C")) ImGui::SetClipboardText(a.path.c_str());
+    if (beginMenu("Add to Collection", Icon::Collection)) {
       collectionMenuItems({a.id});
       ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("Add to Set")) {
+    if (beginMenu("Add to Set", Icon::Layers)) {
       setMenuItems({a.id});
       ImGui::EndMenu();
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Remove from Library", "Del")) removeFromLibrary({a.id});
-    if (ImGui::MenuItem("Delete File...", "Shift+Del")) confirmDelete_ = {a.id};
+    if (menuItem("Remove from Library", Icon::Close, "Del")) removeFromLibrary({a.id});
+    if (menuItem("Delete File...", Icon::Trash, "Shift+Del")) confirmDelete_ = {a.id};
     ImGui::EndPopup();
   }
   ImGui::Dummy(ImVec2(0, px(6)));

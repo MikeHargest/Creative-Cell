@@ -6,6 +6,7 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 
 #include "file_dialog.h"
@@ -38,17 +39,46 @@ void App::drawStatusBar(ImVec2 pos, ImVec2 size) {
   }
   // Background work.
   std::string activity;
+  const bool building = scansInFlight_ == 0 && (countPending_ > 0 || !analyzing_.empty());
+  const int pending = std::max(countPending_, 1);
+  if (building) {
+    if (thumbBatchTotal_ == 0) thumbBatchStart_ = ImGui::GetTime();
+    if (pending > thumbBatchLast_) thumbBatchTotal_ += pending - thumbBatchLast_;  // (more came in)
+    thumbBatchLast_ = pending;
+  } else if (scansInFlight_ == 0) {
+    thumbBatchTotal_ = thumbBatchLast_ = 0;
+  }
   if (scansInFlight_ > 0) {
     activity = "Scanning folders";
-  } else if (countPending_ > 0 || !analyzing_.empty()) {
-    activity = "Building thumbnails  " + formatCount(std::max<int64_t>(countPending_, 1)) + " left";
+  } else if (building) {
+    const int done = std::max(0, thumbBatchTotal_ - pending);
+    activity = "Building thumbnails  " + formatCount(done) + " / " + formatCount(thumbBatchTotal_);
+    // Time left, from the pace so far (once there's a pace to go by).
+    const double elapsed = ImGui::GetTime() - thumbBatchStart_;
+    if (done >= 3 && elapsed > 2.0) {
+      const double left = elapsed / done * pending;
+      char eta[32];
+      if (left < 60.0) std::snprintf(eta, sizeof eta, "  ~%d s left", std::max(1, static_cast<int>(left + 0.5)));
+      else std::snprintf(eta, sizeof eta, "  ~%d min left", static_cast<int>(left / 60.0 + 0.5));
+      activity += eta;
+    }
   }
   if (!activity.empty()) {
     const float r = px(3);
     const float phase = static_cast<float>(ImGui::GetTime() * 3.0);
     const ImVec2 c(x + r, pos.y + size.y * 0.5f);
     dl->AddCircleFilled(c, r, IM_COL32(220, 220, 220, static_cast<int>(120 + 120 * std::sin(phase))));
-    dl->AddText(fonts.mono, fs, ImVec2(x + px(12), ty), col::text2, activity.c_str());
+    float tx = x + px(12);
+    if (building && thumbBatchTotal_ > 0) {
+      // The bar: how much of the batch is done.
+      const float bw = px(120), bh = px(4);
+      const float by = pos.y + (size.y - bh) * 0.5f;
+      const float f = std::clamp(static_cast<float>(thumbBatchTotal_ - pending) / thumbBatchTotal_, 0.0f, 1.0f);
+      dl->AddRectFilled(ImVec2(tx, by), ImVec2(tx + bw, by + bh), col::bg4, bh * 0.5f);
+      if (f > 0.0f) dl->AddRectFilled(ImVec2(tx, by), ImVec2(tx + std::max(bh, bw * f), by + bh), col::text2, bh * 0.5f);
+      tx += bw + px(10);
+    }
+    dl->AddText(fonts.mono, fs, ImVec2(tx, ty), col::text2, activity.c_str());
   }
   std::snprintf(buf, sizeof buf, "v%s", kAppVersion);
   const float vw = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, buf).x;
@@ -196,27 +226,58 @@ void App::drawModals() {
     if (appearing) nameBuf_[0] = 0;
     const bool enter = nameField(appearing);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
-    ImGui::Text("%zu selected model(s) go into it", newSetAssets_.size());
+    if (newSetAssets_.empty()) ImGui::TextUnformatted("Empty for now: drag models onto it later");
+    else ImGui::Text("%zu selected model(s) go into it", newSetAssets_.size());
+    ImGui::PopStyleColor();
+    // The collection it goes in (a set always lives in one): the one shown,
+    // else the first; none yet, a new one by the name typed here.
+    static char newColBuf[128] = "";
+    if (appearing) {
+      std::snprintf(newColBuf, sizeof newColBuf, "%s", "Sets");
+      bool known = false;
+      for (const Collection& c : lib_.collections()) known |= c.id == newSetCollection_;
+      newSetShownCollection_ = source_.kind == SourceKind::Collection ? source_.id : 0;
+      if (!known) newSetCollection_ = lib_.collections().empty() ? 0 : lib_.collections()[0].id;
+    }
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text2));
+    ImGui::TextUnformatted("In collection");
     ImGui::PopStyleColor();
     std::string collectionName;
     for (const Collection& c : lib_.collections()) {
       if (c.id == newSetCollection_) collectionName = c.name;
     }
-    if (!collectionName.empty()) {
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##setCollection", newSetCollection_ ? collectionName.c_str() : "New collection...")) {
+      for (const Collection& c : lib_.collections()) {
+        if (menuItem(c.name.c_str(), Icon::Collection, nullptr, c.id == newSetCollection_)) newSetCollection_ = c.id;
+      }
+      ImGui::Separator();
+      if (menuItem("New collection...", Icon::Plus, nullptr, newSetCollection_ == 0)) newSetCollection_ = 0;
+      ImGui::EndCombo();
+    }
+    if (newSetCollection_ == 0) {
+      ImGui::SetNextItemWidth(-1);
+      ImGui::InputTextWithHint("##newCol", "Collection name", newColBuf, sizeof newColBuf);
+    }
+    if (!newSetAssets_.empty() && newSetCollection_ && newSetCollection_ == newSetShownCollection_) {
       ImGui::Spacing();
-      const std::string label = "Put it in \"" + collectionName + "\" in place of these models";
-      ImGui::Checkbox(label.c_str(), &newSetIntoCollection_);
+      ImGui::Checkbox("In place of these models (they leave the collection, the set holds them)",
+                      &newSetIntoCollection_);
     }
     const int r = buttons("Create", true);
-    if ((r > 0 || enter) && nameBuf_[0]) {
+    if ((r > 0 || enter) && nameBuf_[0] && (newSetCollection_ || newColBuf[0])) {
+      const int64_t cid = newSetCollection_ ? newSetCollection_ : lib_.createCollection(newColBuf);
       const int64_t id = lib_.createSet(nameBuf_);
       lib_.addToSet(id, newSetAssets_);
-      if (!collectionName.empty() && newSetIntoCollection_) {
-        lib_.addSetToCollection(newSetCollection_, id);
-        lib_.removeFromCollection(newSetCollection_, newSetAssets_);  // (they're in the set now)
+      lib_.addSetToCollection(cid, id);
+      if (cid == newSetShownCollection_ && newSetIntoCollection_) {
+        lib_.removeFromCollection(cid, newSetAssets_);  // (they're in the set now)
       }
-      toast("Set \"" + std::string(nameBuf_) + "\" made of " + std::to_string(newSetAssets_.size()) +
-            (newSetAssets_.size() == 1 ? " model" : " models"));
+      if (newSetAssets_.empty()) toast("Set \"" + std::string(nameBuf_) + "\" made: drag models onto it");
+      else toast("Set \"" + std::string(nameBuf_) + "\" made of " + std::to_string(newSetAssets_.size()) +
+                 (newSetAssets_.size() == 1 ? " model" : " models"));
+      expanded_.erase("colfold:" + std::to_string(cid));  // (its collection open, the set in sight)
       newSetAssets_.clear();
       clearSelection();
       ImGui::CloseCurrentPopup();
@@ -276,7 +337,7 @@ void App::drawModals() {
 // another; a section picked in the menu is scrolled to, and the menu marks
 // the one being read.
 namespace {
-const char* const kSettingsSections[] = {"Account", "Watched Folders", "Import", "Thumbnails & Cache",
+const char* const kSettingsSections[] = {"Account", "Watched Folders", "Import", "Matcaps", "Thumbnails & Cache",
                                           "Shortcuts", "Windows", "Later", "About"};
 constexpr int kSettingsSectionCount = static_cast<int>(sizeof kSettingsSections / sizeof kSettingsSections[0]);
 }  // namespace
@@ -452,14 +513,13 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
     }
   }
 
+  gapAndHeader("MATCAPS");
+  drawMatcapSettings();
+
   gapAndHeader("THUMBNAILS & CACHE");
   label(("Data and thumbnails: " + pathU8(dataDir())).c_str());
   ImGui::Dummy(ImVec2(0, px(2)));
-  if (button("Rebuild Thumbnails", false, 0, Icon::Refresh, true)) {
-    thumbs_->clearAll();
-    lib_.resetAnalysis();
-    toast("Rebuilding every thumbnail");
-  }
+  if (button("Rebuild Thumbnails", false, 0, Icon::Refresh, true)) rebuildThumbnails(thumbMatcap_);
   ImGui::SameLine();
   if (button("Open Data Folder", false, 0, Icon::Reveal, true)) openWithDefaultApp(pathU8(dataDir()));
 
@@ -474,7 +534,7 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
       {"Delete", "Remove from library (files stay)"},
       {"Shift+Delete", "Delete files (Recycle Bin)"},
       {"F", "Frame the model"},
-      {"1 2 3 4 5", "Solid / Solid + edges / Wire / Points / Render"},
+      {"1 2 3", "Solid / Solid + edges / Render"},
       {"G", "Floor grid"},
       {"F11 / Esc", "3D view over the whole window / back"},
       {"Left / Right", "File tab: previous / next model in the folder"},
@@ -482,6 +542,9 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
       {"Ctrl+[", "Hide / show the sidebar"},
       {"Ctrl+]", "Preview at the library's right (split) / off"},
       {"Viewer: LMB / RMB / wheel", "Orbit / pan / zoom; double-click frames"},
+      {"Space", "Animation: play / pause"},
+      {"Home / End", "Animation: first / last frame"},
+      {", / .", "Animation: frame back / forward"},
   };
   if (ImGui::BeginTable("##keys", 2, ImGuiTableFlags_SizingStretchProp)) {
     for (const auto& k : keys) {
@@ -500,7 +563,7 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
   {
     const bool on = shellIntegrationRegistered();
     label(on ? "Creative Cell opens 3D files from Explorer and draws their thumbnails there."
-             : "Open FBX / OBJ / glTF / GLB / STL from Explorer in Creative Cell's viewer, with thumbnails.");
+             : "Open FBX / OBJ / glTF / STL / STEP / 3MF / PLY / DAE / 3DS / AMF / OFF from Explorer in Creative Cell's viewer, with thumbnails.");
     label("Files opened from Explorer are only viewed: they don't go into the library.");
     ImGui::Dummy(ImVec2(0, px(2)));
     if (on && shellIntegrationByInstaller()) {
@@ -522,7 +585,24 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
     ImGui::Dummy(ImVec2(0, px(2)));
     label("To open on double-click: right-click a model > Open with > Choose another app >");
     label("Creative Cell > Always (once per format). Windows doesn't let programs set this themselves.");
-    label("Thumbnails Explorer already cached change when the file does (or: Disk Cleanup > Thumbnails).");
+    // Explorer keeps the thumbnails it was given: after a rebuild here (a new
+    // matcap) its pictures of the library's files are made again on request.
+    ImGui::Dummy(ImVec2(0, px(6)));
+    label("Explorer shows a library file's thumbnail as the library draws it, and keeps it until the file changes.");
+    ImGui::Dummy(ImVec2(0, px(2)));
+    if (explorerRefreshing_) {
+      ImGui::BeginDisabled();
+      button("Refreshing Explorer's Thumbnails...", false, 0, Icon::Refresh, true);
+      ImGui::EndDisabled();
+    } else if (button("Refresh Explorer's Thumbnails", false, 0, Icon::Refresh, true)) {
+      refreshExplorerThumbnailsOfLibrary();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      tooltip("The library's files only: Explorer draws them again (the rest of its cache stays)");
+    }
+    ImGui::SameLine();
+    if (button("Disk Cleanup...", false, 0, Icon::External, true)) openDiskCleanup();
+    if (ImGui::IsItemHovered()) tooltip("Windows' Disk Cleanup: tick \"Thumbnails\" to clear Explorer's whole cache");
   }
 
   gapAndHeader("LATER");
@@ -531,6 +611,38 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
 
   gapAndHeader("ABOUT");
   label(("Creative Cell " + std::string(kAppVersion) + "  -  C++ / OpenGL / Dear ImGui / SQLite").c_str());
+  ImGui::Dummy(ImVec2(0, px(8)));
+  ImGui::TextUnformatted("Supported formats");
+  ImGui::Dummy(ImVec2(0, px(2)));
+  {
+    const char* formats[][3] = {
+        {"FBX", ".fbx", "Meshes, skeletons and animation (binary and ASCII)"},
+        {"glTF", ".gltf .glb", "Meshes, skins and animation (Draco, embedded or separate files)"},
+        {"OBJ", ".obj", "Polygons, groups and objects"},
+        {"STL", ".stl", "Binary and ASCII"},
+        {"STEP", ".step .stp", "CAD solids and assemblies (AP203 / AP214 / AP242), part names, real edges"},
+        {"3MF", ".3mf", "3D printing projects (components, several parts)"},
+        {"PLY", ".ply", "Scans: ASCII and binary, with normals (not point clouds)"},
+        {"COLLADA", ".dae", "Scenes, polygons, skinned meshes at rest"},
+        {"3DS", ".3ds", "3D Studio meshes, with their quad edges"},
+        {"AMF", ".amf", "3D printing, plain or zipped"},
+        {"OFF", ".off", "Object File Format (ASCII)"},
+    };
+    if (ImGui::BeginTable("##formats", 3, ImGuiTableFlags_SizingStretchProp)) {
+      for (const auto& f : formats) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(f[0]);
+        ImGui::TableNextColumn();
+        mono("%s", f[1]);
+        ImGui::TableNextColumn();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text2));
+        ImGui::TextUnformatted(f[2]);
+        ImGui::PopStyleColor();
+      }
+      ImGui::EndTable();
+    }
+  }
   ImGui::Dummy(ImVec2(0, px(10)));
   ImGui::EndChild();  // the column
   // Room under the last section, so it can be scrolled to the top too.
@@ -552,4 +664,227 @@ void App::drawSettingsPage(ImVec2 pos, ImVec2 size) {
   }
   ImGui::EndChild();
   endPanel();
+}
+
+// Settings > Matcaps: the looks of the Solid and Edges views as swatches —
+// Clay (built in), the user's own images, then each pack (a subfolder of
+// the matcaps folder). A click picks one; right-click: show it, remove it.
+void App::drawMatcapSettings() {
+  if (!matcaps_) return;
+  auto label = [](const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+  };
+  label("The look of the Solid and Edges views (Render keeps its sun and sky).");
+  label("Your own: square PNG or JPEG pictures of a lit sphere; a folder of them comes in as a pack.");
+  ImGui::Dummy(ImVec2(0, px(6)));
+
+  const float d = px(64);              // a swatch
+  const float cellW = d + px(14);      // with its name under it
+  const float cellH = d + px(26);
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const int perRow = std::max(1, static_cast<int>((avail + px(4)) / cellW));
+
+  // Changes wait until the swatches are drawn (they change the list).
+  std::string pick = viewer_.matcap, removeKey, removePack, reveal;
+  bool picked = false;
+
+  // One swatch; `tex` 0 with `clay`: the built-in look, drawn as a shaded ball.
+  auto swatch = [&](int index, const char* id, const std::string& key, const std::string& name, GLuint tex, bool clay,
+                    const std::string& tip, bool removable) {
+    if (index % perRow) ImGui::SameLine(0, 0);
+    ImGui::PushID(id);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##swatch", ImVec2(cellW, cellH));
+    const bool hov = ImGui::IsItemHovered();
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) pick = key, picked = true;
+    if (hov && !tip.empty()) tooltip(tip.c_str());
+    if (!clay && ImGui::BeginPopupContextItem("##matcapMenu")) {
+      if (menuItem("Show in Explorer", Icon::Reveal)) reveal = key;
+      if (menuItem("Remove (Recycle Bin)", Icon::Trash, nullptr, false, removable)) removeKey = key;
+      ImGui::EndPopup();
+    }
+    ImGui::PopID();
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + cellW * 0.5f, p.y + d * 0.5f + px(2));
+    const float r = d * 0.5f;
+    if (clay) {
+      // (A ball lit from the upper left, as the Clay lighting is.)
+      dl->AddCircleFilled(c, r, IM_COL32(70, 70, 70, 255), 48);
+      for (int i = 0; i < 10; ++i) {
+        const float t = i / 10.0f;
+        const float rr = r * (1.0f - t * 0.85f);
+        const ImVec2 cc(c.x - r * 0.28f * t, c.y - r * 0.30f * t);
+        const int v = 80 + static_cast<int>(t * 130.0f);
+        dl->AddCircleFilled(cc, rr, IM_COL32(v, v, v, 255), 48);
+      }
+    } else if (tex) {
+      dl->AddImageRounded(static_cast<ImTextureID>(tex), ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r),
+                          ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, r);
+    } else {
+      dl->AddCircleFilled(c, r, col::bg2, 48);  // (loading, or not readable)
+    }
+    const bool on = key == viewer_.matcap;
+    if (on) dl->AddCircle(c, r + px(3), col::accent, 48, px(2));
+    else if (hov) dl->AddCircle(c, r + px(3), col::bg4, 48, px(2));
+    const ImVec2 ts = fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, name.c_str());
+    const float tw = std::min(ts.x, cellW - px(4));
+    textClipped(dl, fonts.sans, smallSize(), ImVec2(c.x - tw * 0.5f, p.y + d + px(8)),
+                on || hov ? col::text : col::text3, name.c_str(), cellW - px(4));
+  };
+
+  const std::vector<Matcap>& items = matcaps_->items();
+  // Clay, then the loose ones in the same rows.
+  int n = 0;
+  swatch(n++, "##clay", "", "Clay", 0, true, "Clay (built in)", false);
+  size_t i = 0;
+  for (; i < items.size() && items[i].pack.empty(); ++i) {
+    swatch(n++, items[i].key.c_str(), items[i].key, items[i].name, matcaps_->preview(i), false, items[i].name, true);
+  }
+  // Each pack: its name (with its own buttons), then its swatches.
+  while (i < items.size()) {
+    const std::string pack = items[i].pack;
+    ImGui::Dummy(ImVec2(0, px(4)));
+    ImGui::PushID(pack.c_str());
+    const ImVec2 hp = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    drawIcon(dl, Icon::Folder, ImVec2(hp.x + px(8), hp.y + px(14)), px(13), col::text3);
+    size_t end = i;
+    while (end < items.size() && items[end].pack == pack) ++end;
+    const std::string head = pack + "   " + std::to_string(end - i);
+    textClipped(dl, fonts.sans, textSize(), ImVec2(hp.x + px(22), hp.y + px(6)), col::text2, head.c_str(),
+                w - px(22) - px(70));
+    ImGui::SetCursorScreenPos(ImVec2(hp.x + w - px(62), hp.y));
+    if (iconButton("##revealPack", Icon::Reveal, px(28), false, "Show in Explorer")) reveal = "pack:" + pack;
+    ImGui::SameLine(0, px(2));
+    if (iconButton("##removePack", Icon::Trash, px(28), false, "Remove the pack (Recycle Bin)")) removePack = pack;
+    ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + px(32)));
+    ImGui::PopID();
+    for (int k = 0; i < end; ++i, ++k) {
+      const std::string tip = pack + " / " + items[i].name;
+      swatch(k, items[i].key.c_str(), items[i].key, items[i].name, matcaps_->preview(i), false, tip, true);
+    }
+  }
+  if (!viewer_.matcap.empty() && !matcaps_->find(viewer_.matcap)) {
+    ImGui::Dummy(ImVec2(0, px(2)));
+    label(("\"" + viewer_.matcap + "\" isn't in the folder any more: the views use Clay.").c_str());
+  }
+
+  ImGui::Dummy(ImVec2(0, px(6)));
+  if (button("Add Matcaps...", false, 0, Icon::Plus, true)) {
+    const std::vector<std::string> files = openMatcapFilesDialog(window_);
+    if (!files.empty()) {
+      const int added = matcaps_->addFiles(files, "");
+      toast(added ? "Matcaps added: " + std::to_string(added) : std::string("Nothing new: those are already in"));
+    }
+  }
+  ImGui::SameLine();
+  if (button("Add Pack (Folder)...", false, 0, Icon::FolderPlus, true)) {
+    const std::string dir = pickFolderDialog(window_, "Add Matcap Pack");
+    if (!dir.empty()) {
+      const int added = matcaps_->addPack(dir);
+      toast(added ? "Pack added: " + std::to_string(added) + " matcaps"
+                  : std::string("No new PNG or JPEG images in that folder"));
+    }
+  }
+  ImGui::SameLine();
+  if (button("Open Folder", false, 0, Icon::Reveal, true)) openWithDefaultApp(pathU8(matcaps_->dir()));
+  ImGui::SameLine();
+  if (iconButton("##rescanMatcaps", Icon::Refresh, px(30), false, "Read the folder again (files put there by hand)")) {
+    matcaps_->rescan();
+  }
+  label(("Kept in " + pathU8(matcaps_->dir())).c_str());
+
+  // The library's thumbnails: drawn with a matcap of their own, which the
+  // view's one becomes on a rebuild (until then new ones match the rest).
+  ImGui::Dummy(ImVec2(0, px(8)));
+  {
+    auto nameOf = [&](const std::string& key) -> std::string {
+      if (key.empty()) return "Clay";
+      const Matcap* m = matcaps_->find(key);
+      return m ? (m->pack.empty() ? m->name : m->pack + " / " + m->name) : key + " (gone: Clay)";
+    };
+    ImGui::TextUnformatted(("Thumbnails: " + nameOf(thumbMatcap_)).c_str());
+    const bool differs = viewer_.matcap != thumbMatcap_;
+    label(differs ? ("The view uses " + nameOf(viewer_.matcap) + ": rebuild to draw every thumbnail with it.").c_str()
+                  : "The same as the view.");
+    ImGui::Dummy(ImVec2(0, px(2)));
+    if (button(differs ? "Rebuild Thumbnails with This Matcap" : "Rebuild Thumbnails", differs, 0, Icon::Refresh,
+               true)) {
+      rebuildThumbnails(viewer_.matcap);
+    }
+  }
+
+  // --- what was asked for, now that the list isn't being drawn ---
+  if (picked && pick != viewer_.matcap) {
+    viewer_.matcap = pick;
+    uiStateDirtyAt_ = ImGui::GetTime();
+    // (Picking one is for the solid views: shown in one if Render is on.)
+    if (viewer_.shading == Shading::Render) viewer_.shading = Shading::Solid;
+  }
+  if (!reveal.empty()) {
+    if (reveal.rfind("pack:", 0) == 0) {
+      revealInExplorer(pathU8(matcaps_->dir() / u8(reveal.substr(5))));
+    } else if (const Matcap* m = matcaps_->find(reveal)) {
+      revealInExplorer(pathU8(m->file));
+    }
+  }
+  auto dropPicked = [&](bool gone) {
+    if (gone) {
+      viewer_.matcap.clear();
+      uiStateDirtyAt_ = ImGui::GetTime();
+    }
+  };
+  if (!removeKey.empty()) {
+    const std::string name = matcaps_->find(removeKey) ? matcaps_->find(removeKey)->name : removeKey;
+    if (matcaps_->remove(removeKey)) {
+      dropPicked(viewer_.matcap == removeKey);
+      toast("Moved to the Recycle Bin: " + name);
+    } else {
+      toast("Couldn't remove " + name);
+    }
+  }
+  if (!removePack.empty()) {
+    if (matcaps_->removePack(removePack)) {
+      dropPicked(viewer_.matcap.rfind(removePack + "/", 0) == 0);
+      toast("Pack moved to the Recycle Bin: " + removePack);
+    } else {
+      toast("Couldn't remove the pack " + removePack);
+    }
+  }
+}
+
+void App::rebuildThumbnails(const std::string& matcap) {
+  thumbMatcap_ = matcap;
+  uiStateDirtyAt_ = ImGui::GetTime();
+  thumbs_->clearAll();
+  lib_.resetAnalysis();  // (every model analyzed again: its thumbnail drawn then)
+  toast(matcap.empty() ? std::string("Rebuilding every thumbnail")
+                       : "Rebuilding every thumbnail with " + (matcaps_->find(matcap) ? matcaps_->find(matcap)->name
+                                                                                      : matcap));
+}
+
+void App::refreshExplorerThumbnailsOfLibrary() {
+  if (explorerRefreshing_) return;
+  std::vector<std::string> paths;
+  for (const Asset& a : lib_.assets()) {
+    if (a.error.empty()) paths.push_back(a.path);
+  }
+  if (paths.empty()) {
+    toast("No files in the library");
+    return;
+  }
+  explorerRefreshing_ = true;
+  toast("Refreshing Explorer's thumbnails of " + formatCount(static_cast<int64_t>(paths.size())) + " files");
+  jobs_->run([this, paths = std::move(paths)] {
+    const int n = refreshExplorerThumbnails(paths, [this] { return stopping_.load(); });
+    if (stopping_) return;
+    jobs_->post([this, n] {
+      explorerRefreshing_ = false;
+      toast("Explorer's thumbnails refreshed: " + formatCount(n) + " files");
+    });
+  });
 }

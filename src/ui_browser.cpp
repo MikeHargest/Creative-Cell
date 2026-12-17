@@ -65,13 +65,13 @@ void App::beginDragAssets(int64_t id) {
 void App::collectionMenuItems(const std::vector<int64_t>& ids) {
   for (const Collection& c : lib_.collections()) {
     const bool all = std::all_of(ids.begin(), ids.end(), [&](int64_t id) { return lib_.inCollection(c.id, id); });
-    if (ImGui::MenuItem(c.name.c_str(), nullptr, all)) {
+    if (menuItem(c.name.c_str(), Icon::Collection, nullptr, all)) {
       if (all) lib_.removeFromCollection(c.id, ids);
       else lib_.addToCollection(c.id, ids);
     }
   }
   if (!lib_.collections().empty()) ImGui::Separator();
-  if (ImGui::MenuItem("New Collection...")) {
+  if (menuItem("New Collection...", Icon::Plus)) {
     newCollectionAssets_ = ids;
     newCollectionOpen_ = true;
   }
@@ -80,11 +80,11 @@ void App::collectionMenuItems(const std::vector<int64_t>& ids) {
 // --- sets ---
 
 void App::setMenuItems(const std::vector<int64_t>& ids) {
-  if (ImGui::MenuItem("New Set from Selection...", "Ctrl+G")) newSetFrom(ids);
+  if (menuItem("New Set from Selection...", Icon::Plus, "Ctrl+G")) newSetFrom(ids);
   if (!lib_.sets().empty()) ImGui::Separator();
   for (const ModelSet& s : lib_.sets()) {
     const bool all = std::all_of(ids.begin(), ids.end(), [&](int64_t id) { return lib_.inSet(s.id, id); });
-    if (ImGui::MenuItem(s.name.c_str(), nullptr, all)) {
+    if (menuItem(s.name.c_str(), Icon::Layers, nullptr, all)) {
       if (all) lib_.removeFromSet(s.id, ids);
       else lib_.addToSet(s.id, ids);
     }
@@ -99,34 +99,51 @@ void App::newSetFrom(const std::vector<int64_t>& ids) {
   newSetOpen_ = true;
 }
 
+void App::newSetIn(int64_t collectionId) {
+  newSetAssets_ = selectedIds();
+  newSetCollection_ = collectionId;
+  // (models picked while this collection is shown may move into the set)
+  newSetIntoCollection_ = source_.kind == SourceKind::Collection && source_.id == collectionId;
+  newSetOpen_ = true;
+}
+
 void App::openSet(int64_t setId, int64_t fromCollection) {
   source_ = Source{SourceKind::Set, setId, ""};
   setParent_ = fromCollection;
   clearSelection();
 }
 
-void App::setContextMenu(int64_t setId) {
+void App::setContextMenu(int64_t setId, int64_t inCollection) {
   const ModelSet* s = lib_.findSet(setId);
   if (!s) return;
-  if (ImGui::MenuItem("Open")) openSet(setId, source_.kind == SourceKind::Collection ? source_.id : 0);
-  if (ImGui::MenuItem("Rename...")) renameSet_ = setId;
-  if (ImGui::BeginMenu("Add to Collection")) {
+  if (inCollection < 0) inCollection = source_.kind == SourceKind::Collection ? source_.id : 0;
+  if (menuItem("Open", Icon::Layers)) openSet(setId, inCollection);
+  if (menuItem("Rename...", Icon::Pencil)) renameSet_ = setId;
+  // A set always lives in a collection: its last one can't be unticked.
+  const bool lastHome = lib_.collectionCountOfSet(setId) <= 1;
+  if (beginMenu("Collections", Icon::Collection)) {
     for (const Collection& c : lib_.collections()) {
       const bool in = lib_.setInCollection(c.id, setId);
-      if (ImGui::MenuItem(c.name.c_str(), nullptr, in)) {
+      if (menuItem(c.name.c_str(), Icon::Collection, nullptr, in, !(in && lastHome))) {
         if (in) lib_.removeSetFromCollection(c.id, setId);
         else lib_.addSetToCollection(c.id, setId);
       }
+      if (in && lastHome && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        tooltip("A set always lives in a collection: put it in another one first");
+      }
     }
-    if (lib_.collections().empty()) ImGui::TextDisabled("No collections yet");
     ImGui::EndMenu();
   }
-  if (source_.kind == SourceKind::Collection && lib_.setInCollection(source_.id, setId) &&
-      ImGui::MenuItem("Remove from This Collection")) {
-    lib_.removeSetFromCollection(source_.id, setId);
+  if (inCollection > 0 && lib_.setInCollection(inCollection, setId)) {
+    if (menuItem("Remove from This Collection", Icon::Minus, nullptr, false, !lastHome)) {
+      lib_.removeSetFromCollection(inCollection, setId);
+    }
+    if (lastHome && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      tooltip("A set always lives in a collection: put it in another one first, or delete the set");
+    }
   }
   ImGui::Separator();
-  if (ImGui::MenuItem("Delete Set")) pendingDeleteSet_ = setId;
+  if (menuItem("Delete Set", Icon::Trash)) pendingDeleteSet_ = setId;
   if (ImGui::IsItemHovered()) tooltip("Only the set; its models stay in the library");
 }
 
@@ -226,15 +243,86 @@ void App::drawSetCards(const std::vector<int64_t>& setIds) {
   ImGui::Dummy(ImVec2(1, px(2)));
 }
 
+// The same sets in the list view: rows the height of the model rows, over
+// the table (a click picks one, a double click opens it).
+void App::drawSetRows(const std::vector<int64_t>& setIds) {
+  const float rowH = px(listRowSize_) - px(8);  // (the table's rows: their height less the cell padding)
+  const float w = ImGui::GetContentRegionAvail().x;
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, px(4)));
+  for (int64_t sid : setIds) {
+    const ModelSet* s = lib_.findSet(sid);
+    if (!s) continue;
+    ImGui::PushID(static_cast<int>(sid));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    if (ImGui::InvisibleButton("##setRow", ImVec2(w, rowH))) {
+      clearSelection();
+      focusedSet_ = sid;
+    }
+    const bool hov = ImGui::IsItemHovered();
+    if (hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+      openSet(sid, source_.kind == SourceKind::Collection ? source_.id : 0);
+    }
+    const bool picked = focusedSet_ == sid && selection_.empty();
+    if (ImGui::BeginDragDropSource()) {
+      ImGui::SetDragDropPayload("CC_SET", &sid, sizeof sid);
+      ImGui::Text("Set: %s", s->name.c_str());
+      ImGui::EndDragDropSource();
+    }
+    if (ImGui::BeginPopupContextItem("##setMenu")) {
+      setContextMenu(sid);
+      ImGui::EndPopup();
+    }
+    const ImVec2 e(p.x + w, p.y + rowH);
+    dl->AddRectFilled(p, e, picked ? IM_COL32(38, 38, 38, 255) : hov ? IM_COL32(35, 35, 35, 255) : col::bg2, px(4));
+    if (picked) dl->AddRect(p, e, col::accent, px(4), px(1.5f));  // (as the cards do)
+    // Its first model's picture (or the set icon), the name, how many, "SET".
+    const std::vector<int64_t> members = lib_.setMembers(sid);
+    const float th = rowH - px(6);
+    const ImVec2 t0(p.x + px(8), p.y + px(3));
+    dl->AddRectFilled(t0, ImVec2(t0.x + th, t0.y + th), IM_COL32(19, 19, 19, 255), px(4));
+    GLuint tex = 0;
+    for (int64_t id : members) {
+      const Asset* a = lib_.find(id);
+      if (a && !a->needsAnalysis() && a->error.empty() && (tex = thumbs_->get(id))) break;
+    }
+    if (tex) {
+      dl->AddImageRounded(static_cast<ImTextureID>(tex), t0, ImVec2(t0.x + th, t0.y + th), ImVec2(0, 0), ImVec2(1, 1),
+                          IM_COL32_WHITE, px(4));
+    } else {
+      drawIcon(dl, Icon::Layers, ImVec2(t0.x + th * 0.5f, t0.y + th * 0.5f), std::max(px(12), th * 0.35f), col::text3);
+    }
+    const float cy = p.y + rowH * 0.5f;
+    float x = t0.x + th + px(10);
+    {
+      const float fs = px(11);
+      const ImVec2 bs = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, "SET");
+      const ImVec2 b0(x, cy - (bs.y + px(6)) * 0.5f);
+      dl->AddRectFilled(b0, ImVec2(b0.x + bs.x + px(10), b0.y + bs.y + px(6)), IM_COL32(230, 230, 230, 230), px(4));
+      dl->AddText(fonts.mono, fs, ImVec2(b0.x + px(5), b0.y + px(3)), IM_COL32(10, 10, 10, 255), "SET");
+      x += bs.x + px(18);
+    }
+    const std::string meta = std::to_string(members.size()) + (members.size() == 1 ? " model" : " models");
+    const float metaW = fonts.mono->CalcTextSizeA(monoSize(), FLT_MAX, 0, meta.c_str()).x;
+    textClipped(dl, fonts.sans, textSize(), ImVec2(x, cy - textSize() * 0.5f), hov ? col::text : IM_COL32(215, 215, 215, 255),
+                s->name.c_str(), e.x - x - metaW - px(24));
+    dl->AddText(fonts.mono, monoSize(), ImVec2(e.x - metaW - px(12), cy - monoSize() * 0.5f), col::text3, meta.c_str());
+    if (hov && ImGui::GetCurrentContext()->HoveredIdTimer > 0.6f) tooltip((s->name + "  -  double-click to open").c_str());
+    ImGui::PopID();
+  }
+  ImGui::PopStyleVar();
+  ImGui::Dummy(ImVec2(1, px(4)));
+}
+
 void App::assetContextMenu(int64_t clickedId) {
   if (!ImGui::BeginPopupContextItem("##assetMenu")) return;
   if (ImGui::IsWindowAppearing() && !isSelected(clickedId)) selectOnly(clickedId);
   const std::vector<int64_t> ids = isSelected(clickedId) ? selectedIds() : std::vector<int64_t>{clickedId};
   const Asset* a = lib_.find(clickedId);
   if (a) {
-    if (ImGui::MenuItem("Open", "Enter")) openWithDefaultApp(a->path);
-    if (ImGui::MenuItem("Show in Explorer")) revealInExplorer(a->path);
-    if (ImGui::MenuItem(ids.size() > 1 ? "Copy Paths" : "Copy Path", "Ctrl+C")) {
+    if (menuItem("Open", Icon::External, "Enter")) openWithDefaultApp(a->path);
+    if (menuItem("Show in Explorer", Icon::Reveal)) revealInExplorer(a->path);
+    if (menuItem(ids.size() > 1 ? "Copy Paths" : "Copy Path", Icon::Copy, "Ctrl+C")) {
       std::string text;
       for (int64_t id : ids) {
         if (const Asset* b = lib_.find(id)) text += (text.empty() ? "" : "\r\n") + b->path;
@@ -243,26 +331,26 @@ void App::assetContextMenu(int64_t clickedId) {
     }
     ImGui::Separator();
   }
-  if (ImGui::BeginMenu("Add to Collection")) {
+  if (beginMenu("Add to Collection", Icon::Collection)) {
     collectionMenuItems(ids);
     ImGui::EndMenu();
   }
-  if (source_.kind == SourceKind::Collection && ImGui::MenuItem("Remove from This Collection")) {
+  if (source_.kind == SourceKind::Collection && menuItem("Remove from This Collection", Icon::Minus)) {
     lib_.removeFromCollection(source_.id, ids);
   }
-  if (ImGui::BeginMenu("Add to Set")) {
+  if (beginMenu("Add to Set", Icon::Layers)) {
     setMenuItems(ids);
     ImGui::EndMenu();
   }
-  if (source_.kind == SourceKind::Set && ImGui::MenuItem("Remove from This Set")) {
+  if (source_.kind == SourceKind::Set && menuItem("Remove from This Set", Icon::Minus)) {
     lib_.removeFromSet(source_.id, ids);
   }
-  if (a && !a->error.empty() && ImGui::MenuItem("Try Again")) {
+  if (a && !a->error.empty() && menuItem("Try Again", Icon::Refresh)) {
     lib_.setAnalysisError(a->id, "", 0);
   }
   ImGui::Separator();
-  if (ImGui::MenuItem("Remove from Library", "Del")) removeFromLibrary(ids);
-  if (ImGui::MenuItem("Delete File...", "Shift+Del")) confirmDelete_ = ids;
+  if (menuItem("Remove from Library", Icon::Close, "Del")) removeFromLibrary(ids);
+  if (menuItem("Delete File...", Icon::Trash, "Shift+Del")) confirmDelete_ = ids;
   ImGui::EndPopup();
 }
 
@@ -297,7 +385,32 @@ void App::drawBrowser(ImVec2 pos, ImVec2 size) {
       if (s && (!search_[0] || containsNoCase(s->name, search_))) sets.push_back(sid);
     }
   }
-  if (!sets.empty()) drawSetCards(sets);
+  if (!sets.empty()) {
+    if (viewMode_ == ViewMode::List) drawSetRows(sets);
+    else drawSetCards(sets);
+  }
+  // A set whose models left the library: it kept their files, they can come back.
+  if (source_.kind == SourceKind::Set) {
+    const std::vector<Library::SetItem> gone = lib_.setItemsGone(source_.id);
+    if (!gone.empty()) {
+      const std::string text = std::to_string(gone.size()) + (gone.size() == 1 ? " model" : " models") +
+                               " of this set aren't in the library";
+      ImGui::AlignTextToFramePadding();
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text2));
+      ImGui::TextUnformatted(text.c_str());
+      ImGui::PopStyleColor();
+      if (ImGui::IsItemHovered()) {
+        std::string list;
+        for (size_t i = 0; i < gone.size() && i < 15; ++i) list += gone[i].name + "   " + gone[i].path + "\n";
+        if (gone.size() > 15) list += "... and " + std::to_string(gone.size() - 15) + " more";
+        tooltip(list.c_str());
+      }
+      ImGui::SameLine(0, px(12));
+      if (button("Restore", true, 0.0f, Icon::Refresh, true)) restoreSet(source_.id);
+      if (ImGui::IsItemHovered()) tooltip("Brings them back into the library (and this set) from their files");
+      ImGui::Dummy(ImVec2(0, px(8)));
+    }
+  }
   if (visible_.empty()) {
     if (sets.empty()) drawEmptyState(countAll_ == 0);
   } else if (viewMode_ == ViewMode::Grid) {
@@ -381,14 +494,18 @@ void App::drawBrowserToolbar(float width) {
     viewMode_ = ViewMode::Grid;
     uiStateDirtyAt_ = ImGui::GetTime();
   }
-  // Tile size.
-  if (viewMode_ == ViewMode::Grid && width > px(860)) {
+  // Size: of the tiles, or of the list's rows (each view keeps its own).
+  if (width > px(860)) {
     place(px(84));
     ImGui::SetNextItemWidth(px(84));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, px(2)));
     ImGui::SetCursorScreenPos(ImVec2(rx + px(8), cy - px(7)));
-    if (ImGui::SliderFloat("##tile", &tileSize_, 110.0f, 300.0f, "")) uiStateDirtyAt_ = ImGui::GetTime();
-    if (ImGui::IsItemHovered()) tooltip("Tile size");
+    const bool grid = viewMode_ == ViewMode::Grid;
+    if (grid ? ImGui::SliderFloat("##tile", &tileSize_, 110.0f, 300.0f, "")
+             : ImGui::SliderFloat("##row", &listRowSize_, 28.0f, 120.0f, "")) {
+      uiStateDirtyAt_ = ImGui::GetTime();
+    }
+    if (ImGui::IsItemHovered()) tooltip(grid ? "Tile size" : "Row size");
     ImGui::PopStyleVar();
   }
   // Sort.
@@ -415,10 +532,11 @@ void App::drawBrowserToolbar(float width) {
   }
   // Format.
   {
-    const char* labels[] = {"All formats", "FBX", "OBJ", "glTF / GLB", "STL"};
-    const char* keys[] = {"", "fbx", "obj", "gltf", "stl"};
+    const char* labels[] = {"All formats", "FBX", "OBJ", "glTF / GLB", "STL", "STEP", "3MF", "PLY", "COLLADA (DAE)", "3DS", "AMF", "OFF"};
+    const char* keys[] = {"", "fbx", "obj", "gltf", "stl", "step", "3mf", "ply", "dae", "3ds", "amf", "off"};
+    constexpr int kFormats = static_cast<int>(sizeof keys / sizeof keys[0]);
     const char* current = labels[0];
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kFormats; ++i) {
       if (format_ == keys[i]) current = labels[i];
     }
     const std::string label = std::string(current) + "     ";  // room for the chevron
@@ -431,7 +549,7 @@ void App::drawBrowserToolbar(float width) {
     if (ImGui::IsItemHovered()) tooltip("Format");
     ImGui::SetNextWindowPos(ImVec2(rx + px(8) + w, cy + chipH * 0.5f + px(4)), ImGuiCond_Always, ImVec2(1, 0));
     if (ImGui::BeginPopup("##formatMenu")) {
-      for (int i = 0; i < 5; ++i) {
+      for (int i = 0; i < kFormats; ++i) {
         if (i == 1) ImGui::Separator();
         if (ImGui::MenuItem(labels[i], nullptr, format_ == keys[i])) format_ = keys[i];
       }
@@ -700,7 +818,7 @@ void App::drawList() {
     }
   }
 
-  const float rowH = px(36);
+  const float rowH = px(listRowSize_);
   if (scrollToFocus_) {
     scrollToFocus_ = false;
     auto it = std::find(visible_.begin(), visible_.end(), focused_);
@@ -743,8 +861,8 @@ void App::drawList() {
         dl->AddImageRounded(static_cast<ImTextureID>(tex), t0, ImVec2(t0.x + th, t0.y + th), ImVec2(0, 0), ImVec2(1, 1),
                             IM_COL32_WHITE, px(4));
       } else {
-        drawIcon(dl, a->error.empty() ? Icon::Box : Icon::Warning, ImVec2(t0.x + th * 0.5f, t0.y + th * 0.5f), px(12),
-                 col::text3);
+        drawIcon(dl, a->error.empty() ? Icon::Box : Icon::Warning, ImVec2(t0.x + th * 0.5f, t0.y + th * 0.5f),
+                 std::max(px(12), th * 0.35f), col::text3);
       }
       const float nameX = t0.x + th + px(10);
       const float colW = ImGui::GetContentRegionAvail().x;

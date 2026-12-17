@@ -66,6 +66,19 @@ CREATE TABLE IF NOT EXISTS set_assets(
 CREATE TABLE IF NOT EXISTS excluded(path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS collection_sets(
   collection_id INTEGER NOT NULL, set_id INTEGER NOT NULL, PRIMARY KEY(collection_id, set_id));
+-- Each model of a set by its file (key: the path lowered), kept whether or
+-- not the model is in the library: one that left it (a folder no longer
+-- watched or hidden, the file deleted) is back in the set with its file.
+CREATE TABLE IF NOT EXISTS set_items(
+  set_id INTEGER NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+  PRIMARY KEY(set_id, key));
+CREATE INDEX IF NOT EXISTS set_items_key ON set_items(key);
+-- The collections of models that left the library, the same way (by key);
+-- dropped once the file is back.
+CREATE TABLE IF NOT EXISTS kept_collection_assets(
+  collection_id INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(collection_id, path));
+CREATE INDEX IF NOT EXISTS kept_collection_assets_path ON kept_collection_assets(path);
+DROP TABLE IF EXISTS kept_set_assets;
 PRAGMA user_version = 1;
 )SQL";
 
@@ -184,6 +197,21 @@ void Library::load() {
     Stmt s(db_, "SELECT set_id,asset_id FROM set_assets");
     while (s.step()) setMembers_[s.i64(0)].insert(s.i64(1));
   }
+  setItems_.clear();
+  {
+    Stmt s(db_, "SELECT set_id,key,path,name FROM set_items");
+    while (s.step()) setItems_[s.i64(0)][s.str(1)] = SetItem{s.str(2), s.str(3)};
+  }
+  {
+    // Files from before sets kept them: the members there are now.
+    exec("BEGIN");
+    for (const auto& [sid, ids] : setMembers_) {
+      for (int64_t id : ids) {
+        if (const Asset* a = find(id); a && !setItems_[sid].count(lower(a->path))) keepSetItem(sid, *a);
+      }
+    }
+    exec("COMMIT");
+  }
   {
     Stmt s(db_, "SELECT collection_id,set_id FROM collection_sets");
     while (s.step()) collectionSets_[s.i64(0)].insert(s.i64(1));
@@ -198,6 +226,14 @@ void Library::load() {
     while (s.step()) settings_[s.str(0)] = s.str(1);
   }
   touch();
+}
+
+void Library::keepSetItem(int64_t sid, const Asset& a) {
+  const std::string key = lower(a.path);
+  Stmt s(db_, "INSERT OR REPLACE INTO set_items(set_id,key,path,name) VALUES(?1,?2,?3,?4)");
+  s.bind(1, sid).bind(2, key).bind(3, a.path).bind(4, a.name);
+  s.run();
+  setItems_[sid][key] = SetItem{a.path, a.name};
 }
 
 void Library::sortSets() {
@@ -268,6 +304,33 @@ int64_t Library::insertAsset(const FileEntry& f, int64_t folderId) {
   a.id = sqlite3_last_insert_rowid(db_);
   byId_[a.id] = assets_.size();
   byPath_[lower(a.path)] = a.id;
+  // A file that was in the library before: back in its sets and collections.
+  const std::string key = lower(a.path);
+  for (const auto& [sid, items] : setItems_) {
+    if (!items.count(key) || !findSet(sid)) continue;
+    Stmt m(db_, "INSERT OR IGNORE INTO set_assets(set_id,asset_id) VALUES(?1,?2)");
+    m.bind(1, sid).bind(2, a.id);
+    m.run();
+    setMembers_[sid].insert(a.id);
+  }
+  {
+    Stmt k(db_, "SELECT collection_id FROM kept_collection_assets WHERE path=?1");
+    k.bind(1, key);
+    std::vector<int64_t> cids;
+    while (k.step()) cids.push_back(k.i64(0));
+    for (int64_t cid : cids) {
+      if (std::none_of(collections_.begin(), collections_.end(), [&](const Collection& c) { return c.id == cid; })) continue;
+      Stmt m(db_, "INSERT OR IGNORE INTO collection_assets(collection_id,asset_id) VALUES(?1,?2)");
+      m.bind(1, cid).bind(2, a.id);
+      m.run();
+      members_[cid].insert(a.id);
+    }
+  }
+  {
+    Stmt d(db_, "DELETE FROM kept_collection_assets WHERE path=?1");
+    d.bind(1, key);
+    d.run();
+  }
   assets_.push_back(std::move(a));
   return assets_.back().id;
 }
@@ -403,7 +466,7 @@ void Library::setAnalysis(int64_t id, const ModelStats& s, int64_t analyzedMtime
   a->analyzedMtime = analyzedMtime;
   a->error.clear();
   writeAsset(*a);
-  touch();
+  ++analysisRevision_;
 }
 
 void Library::setAnalysisError(int64_t id, const std::string& error, int64_t analyzedMtime) {
@@ -412,7 +475,7 @@ void Library::setAnalysisError(int64_t id, const std::string& error, int64_t ana
   a->error = error;
   a->analyzedMtime = analyzedMtime;
   writeAsset(*a);
-  touch();
+  ++analysisRevision_;
 }
 
 void Library::resetAnalysis() {
@@ -454,6 +517,7 @@ int64_t Library::relink(int64_t id, const FileEntry& raw) {
     const int64_t other = it->second;
     for (int64_t cid : collectionsOf(id)) addToCollection(cid, {other});
     for (int64_t sid : setsOf(id)) addToSet(sid, {other});
+    dropSetItems(lower(findMut(id)->path));  // (the old file isn't the set's any more: the found one is)
     if (Asset* b = findMut(other); b && b->hidden) {
       b->hidden = false;
       writeAsset(*b);
@@ -468,6 +532,7 @@ int64_t Library::relink(int64_t id, const FileEntry& raw) {
   for (const WatchedFolder& fo : folders_) {
     if (pathInside(f.path, fo.path)) folderId = fo.id;
   }
+  dropSetItems(lower(a.path));  // (kept again under the new path below)
   byPath_.erase(lower(a.path));
   a.path = f.path;
   a.name = stemOf(f.path);
@@ -485,15 +550,35 @@ int64_t Library::relink(int64_t id, const FileEntry& raw) {
     s.run();
   }
   writeAsset(a);
+  for (int64_t sid : setsOf(id)) keepSetItem(sid, a);
   exec("COMMIT");
   byPath_[lower(a.path)] = id;
   touch();
   return id;
 }
 
+void Library::dropSetItems(const std::string& key) {
+  Stmt d(db_, "DELETE FROM set_items WHERE key=?1");
+  d.bind(1, key);
+  d.run();
+  for (auto& [sid, items] : setItems_) items.erase(key);
+}
+
 void Library::forget(const std::vector<int64_t>& ids) {
   if (ids.empty()) return;
   exec("BEGIN");
+  // Their collections kept by path, for when they come back (sets keep
+  // their files anyway).
+  for (int64_t id : ids) {
+    const Asset* a = find(id);
+    if (!a) continue;
+    for (const auto& [cid, set] : members_) {
+      if (!set.count(id)) continue;
+      Stmt k(db_, "INSERT OR IGNORE INTO kept_collection_assets(collection_id,path) VALUES(?1,?2)");
+      k.bind(1, cid).bind(2, lower(a->path));
+      k.run();
+    }
+  }
   for (int64_t id : ids) {
     Stmt s(db_, "DELETE FROM assets WHERE id=?1");
     s.bind(1, id);
@@ -541,6 +626,8 @@ void Library::renameCollection(int64_t id, const std::string& name) {
 }
 
 void Library::deleteCollection(int64_t id) {
+  // Its sets that live nowhere else go with it (a set is always in a collection).
+  for (int64_t sid : setsOnlyIn(id)) deleteSet(sid);
   {
     Stmt s(db_, "DELETE FROM collections WHERE id=?1");
     s.bind(1, id);
@@ -552,7 +639,12 @@ void Library::deleteCollection(int64_t id) {
     s.run();
   }
   {
-    Stmt s(db_, "DELETE FROM collection_sets WHERE collection_id=?1");  // (the sets stay)
+    Stmt s(db_, "DELETE FROM collection_sets WHERE collection_id=?1");  // (its sets in other collections stay)
+    s.bind(1, id);
+    s.run();
+  }
+  {
+    Stmt s(db_, "DELETE FROM kept_collection_assets WHERE collection_id=?1");
     s.bind(1, id);
     s.run();
   }
@@ -698,7 +790,7 @@ void Library::renameSet(int64_t id, const std::string& name) {
 void Library::deleteSet(int64_t id) {
   exec("BEGIN");
   for (const char* sql : {"DELETE FROM sets WHERE id=?1", "DELETE FROM set_assets WHERE set_id=?1",
-                          "DELETE FROM collection_sets WHERE set_id=?1"}) {
+                          "DELETE FROM collection_sets WHERE set_id=?1", "DELETE FROM set_items WHERE set_id=?1"}) {
     Stmt s(db_, sql);
     s.bind(1, id);
     s.run();
@@ -706,6 +798,7 @@ void Library::deleteSet(int64_t id) {
   exec("COMMIT");
   sets_.erase(std::remove_if(sets_.begin(), sets_.end(), [&](const ModelSet& m) { return m.id == id; }), sets_.end());
   setMembers_.erase(id);
+  setItems_.erase(id);
   for (auto& [cid, set] : collectionSets_) set.erase(id);
   touch();
 }
@@ -717,6 +810,7 @@ void Library::addToSet(int64_t sid, const std::vector<int64_t>& ids) {
     s.bind(1, sid).bind(2, id);
     s.run();
     setMembers_[sid].insert(id);
+    if (const Asset* a = find(id)) keepSetItem(sid, *a);
   }
   exec("COMMIT");
   touch();
@@ -729,9 +823,29 @@ void Library::removeFromSet(int64_t sid, const std::vector<int64_t>& ids) {
     s.bind(1, sid).bind(2, id);
     s.run();
     setMembers_[sid].erase(id);
+    if (const Asset* a = find(id)) {
+      const std::string key = lower(a->path);
+      Stmt d(db_, "DELETE FROM set_items WHERE set_id=?1 AND key=?2");
+      d.bind(1, sid).bind(2, key);
+      d.run();
+      setItems_[sid].erase(key);
+    }
   }
   exec("COMMIT");
   touch();
+}
+
+std::vector<Library::SetItem> Library::setItemsGone(int64_t sid) const {
+  std::vector<SetItem> out;
+  auto it = setItems_.find(sid);
+  if (it == setItems_.end()) return out;
+  for (const auto& [key, item] : it->second) {
+    const auto at = byPath_.find(key);
+    const Asset* a = at == byPath_.end() ? nullptr : find(at->second);
+    if (!a || a->hidden) out.push_back(item);
+  }
+  std::sort(out.begin(), out.end(), [](const SetItem& a, const SetItem& b) { return lower(a.name) < lower(b.name); });
+  return out;
 }
 
 bool Library::inSet(int64_t sid, int64_t aid) const {
@@ -769,12 +883,43 @@ void Library::addSetToCollection(int64_t cid, int64_t sid) {
   touch();
 }
 
-void Library::removeSetFromCollection(int64_t cid, int64_t sid) {
+bool Library::removeSetFromCollection(int64_t cid, int64_t sid) {
+  if (!setInCollection(cid, sid) || collectionCountOfSet(sid) <= 1) return false;  // (its last home)
   Stmt s(db_, "DELETE FROM collection_sets WHERE collection_id=?1 AND set_id=?2");
   s.bind(1, cid).bind(2, sid);
   s.run();
   collectionSets_[cid].erase(sid);
   touch();
+  return true;
+}
+
+int Library::collectionCountOfSet(int64_t sid) const {
+  int n = 0;
+  for (const Collection& c : collections_) n += setInCollection(c.id, sid) ? 1 : 0;
+  return n;
+}
+
+std::vector<int64_t> Library::setsOnlyIn(int64_t cid) const {
+  std::vector<int64_t> out;
+  for (int64_t sid : setsInCollection(cid)) {
+    if (collectionCountOfSet(sid) == 1) out.push_back(sid);
+  }
+  return out;
+}
+
+int Library::adoptLooseSets(const std::string& name) {
+  std::vector<int64_t> loose;
+  for (const ModelSet& s : sets_) {
+    if (collectionCountOfSet(s.id) == 0) loose.push_back(s.id);
+  }
+  if (loose.empty()) return 0;
+  int64_t cid = 0;
+  for (const Collection& c : collections_) {
+    if (c.name == name) cid = c.id;
+  }
+  if (!cid) cid = createCollection(name);
+  for (int64_t sid : loose) addSetToCollection(cid, sid);
+  return static_cast<int>(loose.size());
 }
 
 bool Library::setInCollection(int64_t cid, int64_t sid) const {

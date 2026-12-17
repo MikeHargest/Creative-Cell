@@ -23,6 +23,7 @@
 #include "file_dialog.h"
 #include "ole_drag.h"
 #include "scanner.h"
+#include "shell_integration.h"
 #include "util.h"
 
 namespace {
@@ -112,8 +113,13 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
   jobs_ = std::make_unique<Jobs>();
   jobs_->onPost = [] { glfwPostEmptyEvent(); };  // a result wakes the main loop
   thumbs_ = std::make_unique<ThumbCache>(*jobs_, dataDir() / L"thumbs");
+  matcaps_ = std::make_unique<MatcapLibrary>(*jobs_, dataDir() / L"matcaps");
   // A thumbnail file gone (cache cleared by hand): made again.
   thumbs_->onMissing = [this](int64_t id) {
+    // (Analyzed, its picture not drawn yet: not missing, just not there yet.)
+    for (const PendingThumb& p : thumbQueue_) {
+      if (p.id == id) return;
+    }
     const Asset* a = lib_.find(id);
     if (a && !a->needsAnalysis() && a->error.empty()) {
       lib_.setAnalysisError(id, "", 0);  // analyzed_mtime 0: analyzed again
@@ -122,6 +128,16 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
   };
 
   applyLibrarySettings();
+
+  // Thumbnails made before Explorer's handler could find them by file: found
+  // from now on (once, in the background).
+  if (!libraryUnavailable_ && lib_.settingInt("thumbs.byfile", 0) == 0) {
+    std::vector<std::pair<int64_t, std::filesystem::path>> files;
+    for (const Asset& a : lib_.assets()) {
+      if (!a.needsAnalysis() && a.error.empty()) files.emplace_back(a.id, u8(a.path));
+    }
+    thumbs_->linkForExplorer(std::move(files), [this] { lib_.setSetting("thumbs.byfile", "1"); });
+  }
 
   if (libraryUnavailable_) {
     toast("The library couldn't be opened: it isn't shown. See the Library tab.");
@@ -183,14 +199,28 @@ void App::applyLibrarySettings() {
   inspectorW_ = lib_.settingFloat("ui.inspectorW", inspectorW_);
   viewerFrac_ = lib_.settingFloat("ui.viewerFrac", viewerFrac_);
   infoFolded_ = lib_.settingInt("ui.infoFolded", 0);
+  sideFolded_ = lib_.settingInt("ui.sideFolded", 0);
   infoHidden_ = lib_.settingInt("ui.infoHidden", 0) != 0;
   tileSize_ = lib_.settingFloat("ui.tile", tileSize_);
+  listRowSize_ = std::clamp(lib_.settingFloat("ui.listRow", listRowSize_), 28.0f, 120.0f);
   viewMode_ = static_cast<ViewMode>(lib_.settingInt("ui.view", 0));
   sort_ = static_cast<SortBy>(lib_.settingInt("ui.sort", 0));
   sortDesc_ = lib_.settingInt("ui.sortDesc", 1) != 0;
   viewer_.shading = static_cast<Shading>(lib_.settingInt("viewer.shading", 0));
+  // (Wire and Points left the bar: one saved from before is Solid now.)
+  if (viewer_.shading == Shading::Wire || viewer_.shading == Shading::Points) viewer_.shading = Shading::Solid;
   viewer_.grid = lib_.settingInt("viewer.grid", 1) != 0;
   viewer_.ao = lib_.settingInt("viewer.ao", 0) != 0;
+  viewer_.matcap = lib_.setting("viewer.matcap");
+  thumbMatcap_ = lib_.setting("thumbs.matcap");
+  viewer_.zUp = lib_.settingInt("viewer.zUp", 0) != 0;
+  // A set always lives in a collection: ones from before that rule go into "Sets".
+  lib_.adoptLooseSets("Sets");
+  // Turned on from Settings: brought up to date (new formats get "Open with" too).
+  if (shellIntegrationRegistered() && !shellIntegrationByInstaller()) {
+    std::string ignored;
+    registerShellIntegration(ignored);
+  }
   copyOnImport_ = lib_.settingInt("import.copy", 0) != 0;
   libraryDir_ = lib_.setting("import.dir", defaultLibraryDir());
   viewer_.camera.resetToIsometricView();
@@ -210,6 +240,7 @@ void App::shutdown() {
   viewer_.mesh.release();
   viewer_.target.release();
   thumbs_.reset();
+  matcaps_.reset();
   renderer_.shutdown();
   lib_.close();
 }
@@ -222,14 +253,19 @@ void App::saveUiState() {
   lib_.setSetting("ui.inspectorW", std::to_string(inspectorW_));
   lib_.setSetting("ui.viewerFrac", std::to_string(viewerFrac_));
   lib_.setSetting("ui.infoFolded", std::to_string(infoFolded_));
+  lib_.setSetting("ui.sideFolded", std::to_string(sideFolded_));
   lib_.setSetting("ui.infoHidden", infoHidden_ ? "1" : "0");
   lib_.setSetting("ui.tile", std::to_string(tileSize_));
+  lib_.setSetting("ui.listRow", std::to_string(listRowSize_));
   lib_.setSetting("ui.view", std::to_string(static_cast<int>(viewMode_)));
   lib_.setSetting("ui.sort", std::to_string(static_cast<int>(sort_)));
   lib_.setSetting("ui.sortDesc", sortDesc_ ? "1" : "0");
   lib_.setSetting("viewer.shading", std::to_string(static_cast<int>(viewer_.shading)));
   lib_.setSetting("viewer.grid", viewer_.grid ? "1" : "0");
   lib_.setSetting("viewer.ao", viewer_.ao ? "1" : "0");
+  lib_.setSetting("viewer.matcap", viewer_.matcap);
+  lib_.setSetting("thumbs.matcap", thumbMatcap_);
+  lib_.setSetting("viewer.zUp", viewer_.zUp ? "1" : "0");
   lib_.setSetting("import.copy", copyOnImport_ ? "1" : "0");
   lib_.setSetting("import.dir", libraryDir_);
   uiStateDirtyAt_ = 0.0;
@@ -497,26 +533,35 @@ void App::pumpAnalysis() {
   // several times its size in memory while it loads. One always goes,
   // however big.
   constexpr int64_t kBytesInFlight = 768ll << 20;
-  const int limit = std::max(2, jobs_->threads() / 2);
+  // All the workers but one (a model opened in the view starts at once).
+  const int limit = std::max(2, jobs_->threads() - 1);
   if (static_cast<int>(analyzing_.size()) >= limit || thumbQueue_.size() >= 3) return;
   int64_t inFlight = 0;
   for (const auto& [id, bytes] : analyzing_) inFlight += bytes;
   auto start = [this, &inFlight](const Asset& a) {
     analyzing_[a.id] = a.size;
     inFlight += a.size;
-    const int64_t id = a.id, mtime = a.mtime;
+    const int64_t id = a.id, mtime = a.mtime, bytes = a.size;
     const std::string path = a.path;
-    jobs_->run([this, id, mtime, path] {
+    const double queuedAt = profileNowMs();
+    jobs_->run([this, id, mtime, path, bytes, queuedAt] {
+      double t = profileNowMs();
+      profileRecord("job_wait", id, t - queuedAt, bytes);
       Model model;
       std::string error;
       auto mesh = std::make_shared<RenderMesh>();
       bool ok = loadModel(path, model, error, [this] { return stopping_.load(); });
       if (stopping_) return;  // closing: the rest (a big mesh's build) isn't waited for
+      profileRecord("load", id, profileNowMs() - t, bytes);
       ModelStats stats;
       if (ok) {
         try {
-          *mesh = buildRenderMesh(model);
+          t = profileNowMs();
+          *mesh = buildRenderMesh(model, 40.0f, false);  // (no wireframe: the thumbnail and stats need none)
+          profileRecord("build", id, profileNowMs() - t, static_cast<int64_t>(mesh->indices.size() / 3));
+          t = profileNowMs();
           stats = modelStats(model, *mesh);
+          profileRecord("stats", id, profileNowMs() - t);
         } catch (const std::bad_alloc&) {
           ok = false;
           error = "Not enough memory to open this file.";
@@ -531,7 +576,7 @@ void App::pumpAnalysis() {
           return;
         }
         lib_.setAnalysis(id, stats, mtime);
-        thumbQueue_.push_back({id, mesh});
+        thumbQueue_.push_back({id, mesh, profileNowMs()});
       });
     });
   };
@@ -556,10 +601,19 @@ void App::renderPendingThumbnails() {
   while (!thumbQueue_.empty() && glfwGetTime() - t0 < 0.010) {
     PendingThumb p = std::move(thumbQueue_.front());
     thumbQueue_.erase(thumbQueue_.begin());
+    double t = profileNowMs();
+    profileRecord("render_wait", p.id, t - p.readyAt);
     GpuMesh g;
     uploadMesh(*p.mesh, g);
+    profileRecord("upload", p.id, profileNowMs() - t);
+    t = profileNowMs();
     std::vector<uint8_t> rgba;
-    if (renderer_.thumbnail(g, ThumbCache::kSize, rgba)) thumbs_->put(p.id, std::move(rgba));
+    const bool drawn = renderer_.thumbnail(g, ThumbCache::kSize, rgba, thumbMatcapTexture());
+    profileRecord("draw_read", p.id, profileNowMs() - t);
+    if (drawn) {
+      const Asset* a = lib_.find(p.id);
+      thumbs_->put(p.id, std::move(rgba), a ? u8(a->path) : std::filesystem::path());
+    }
     g.release();
   }
 }
@@ -570,6 +624,7 @@ void App::loadViewer(int64_t id) {
   viewer_.setId = 0;
   ++viewer_.token;
   viewer_.mesh.release();
+  resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
   viewer_.loading = false;
@@ -600,6 +655,7 @@ void App::loadSetViewer(int64_t setId) {
   viewer_.setId = setId;
   ++viewer_.token;
   viewer_.mesh.release();
+  resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
   viewer_.loading = false;
@@ -669,9 +725,7 @@ void App::loadSetViewer(int64_t setId) {
           uploadMesh(*mesh, viewer_.mesh);
           viewer_.stats = total;
           viewer_.statsValid = true;
-          frameViewer();
-          viewer_.floorY = viewer_.mesh.min.y;
-          viewer_.gridStep = niceGridStep(std::max(viewer_.mesh.radius(), 1e-4f));
+          meshShown();
           if (failed) toast(std::to_string(failed) + (failed == 1 ? " model of the set" : " models of the set") +
                             " couldn't be read");
         });
@@ -684,6 +738,7 @@ void App::openInViewer(const std::string& path) {
   viewer_.assetId = -1;  // (a file outside the library)
   ++viewer_.token;
   viewer_.mesh.release();
+  resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
   viewer_.statsValid = false;
@@ -722,7 +777,9 @@ void App::startViewerLoad(const std::string& path, int64_t id, int64_t mtime) {
         std::string error;
         auto mesh = std::make_shared<RenderMesh>();
         // Another model picked meanwhile: this one gives up halfway.
-        bool ok = loadModel(path, model, error, [this, token] { return stopping_ || viewer_.token != token; });
+        // (with its animation: the viewer plays it)
+        bool ok = loadModel(
+            path, model, error, [this, token] { return stopping_ || viewer_.token != token; }, true);
         ModelStats stats;
         if (ok) {
           try {
@@ -733,7 +790,8 @@ void App::startViewerLoad(const std::string& path, int64_t id, int64_t mtime) {
             error = "Not enough memory to open this file.";
           }
         }
-        jobs_->post([this, token, id, mtime, ok, error, stats, mesh] {
+        std::shared_ptr<Rig> rig = ok && !mesh->skinSlots.empty() ? model.rig : nullptr;
+        jobs_->post([this, token, id, path, mtime, ok, error, stats, mesh, rig] {
           if (token != viewer_.token) return;
           viewer_.loading = false;
           if (!ok) {
@@ -741,22 +799,50 @@ void App::startViewerLoad(const std::string& path, int64_t id, int64_t mtime) {
             return;
           }
           uploadMesh(*mesh, viewer_.mesh);
+          if (rig && viewer_.mesh.skinVbo) {
+            viewer_.anim.rig = rig;
+            viewer_.anim.playing = true;  // (an animated file starts moving)
+            // Seen before (another tab and back): where it was left, paused or not.
+            const auto place = viewer_.animPlaces.find(lower(normalizePath(path)));
+            if (place != viewer_.animPlaces.end()) {
+              viewer_.anim.clip = std::clamp(place->second.clip, 0, static_cast<int>(rig->clips.size()) - 1);
+              viewer_.anim.time = std::clamp(place->second.time, 0.0,
+                                             static_cast<double>(rig->clips[viewer_.anim.clip].duration));
+              viewer_.anim.playing = place->second.playing;
+            }
+          }
           viewer_.stats = stats;
           viewer_.statsValid = true;
-          const float r = std::max(viewer_.mesh.radius(), 1e-4f);
-          frameViewer();
-          viewer_.floorY = viewer_.mesh.min.y;
-          viewer_.gridStep = niceGridStep(r);
           // The same load serves the library when it wasn't analyzed yet.
           const Asset* a = id > 0 ? lib_.find(id) : nullptr;
           if (a && a->needsAnalysis() && a->mtime == mtime && !analyzing_.count(id)) {
             lib_.setAnalysis(id, stats, mtime);
             std::vector<uint8_t> rgba;
-            if (renderer_.thumbnail(viewer_.mesh, ThumbCache::kSize, rgba)) thumbs_->put(id, std::move(rgba));
+            if (renderer_.thumbnail(viewer_.mesh, ThumbCache::kSize, rgba, thumbMatcapTexture())) {
+              thumbs_->put(id, std::move(rgba), u8(a->path));
+            }
           }
+          meshShown();  // (after the thumbnail: the library's pictures stay as the file is)
         });
       },
       true);
+}
+
+void App::meshShown() {
+  if (viewer_.zUp) turnMeshUp(viewer_.mesh, true);
+  frameViewer();
+  viewer_.floorY = viewer_.mesh.min.y;
+  viewer_.gridStep = niceGridStep(std::max(viewer_.mesh.radius(), 1e-4f));
+}
+
+void App::setViewerZUp(bool on) {
+  if (viewer_.zUp == on) return;
+  viewer_.zUp = on;
+  uiStateDirtyAt_ = ImGui::GetTime();
+  if (!viewer_.mesh.valid()) return;
+  turnMeshUp(viewer_.mesh, on);
+  viewer_.floorY = viewer_.mesh.min.y;
+  frameViewer();
 }
 
 void App::frameViewer() {
@@ -779,6 +865,32 @@ void App::removeFromLibrary(const std::vector<int64_t>& ids) {
   toast("Removed " + std::to_string(ids.size()) + (ids.size() == 1 ? " model" : " models") +
             " from the library (files stay)",
         ids);
+}
+
+void App::restoreSet(int64_t setId) {
+  int back = 0, gone = 0, inHidden = 0;
+  std::vector<int64_t> unhide;
+  for (const Library::SetItem& item : lib_.setItemsGone(setId)) {
+    if (const Asset* a = lib_.findByPath(item.path)) {  // removed with Undo: still there, hidden
+      unhide.push_back(a->id);
+      ++back;
+      continue;
+    }
+    FileEntry e;
+    if (!statFile(item.path, e)) {
+      ++gone;
+    } else if (lib_.isExcluded(item.path)) {
+      ++inHidden;  // (its folder is hidden: shown again, it's back by itself)
+    } else {
+      lib_.addFile(e);  // (back in the set as it's added)
+      ++back;
+    }
+  }
+  if (!unhide.empty()) lib_.setHidden(unhide, false);
+  std::string msg = "Restored " + std::to_string(back) + (back == 1 ? " model" : " models");
+  if (inHidden) msg += "; " + std::to_string(inHidden) + " in hidden folders (show them to bring those back)";
+  if (gone) msg += "; " + std::to_string(gone) + " no longer on disk";
+  toast(msg);
 }
 
 void App::deleteFiles(const std::vector<int64_t>& ids) {
@@ -832,9 +944,19 @@ bool App::inSource(const Asset& a, const Source& s) const {
 }
 
 void App::refreshVisible() {
+  // Analysis results come one by one, many a second while a library is
+  // first read: what they change (the count left, the sort by triangles) is
+  // caught up with twice a second, not at every one (each catch-up goes
+  // through every model).
+  const double now = glfwGetTime();
+  if (seenAnalysisRev_ != lib_.analysisRevision() && now - seenAnalysisAt_ > 0.5) {
+    seenAnalysisRev_ = lib_.analysisRevision();
+    seenAnalysisAt_ = now;
+  }
   // Counts for the sidebar.
-  if (countsRev_ != lib_.revision()) {
+  if (countsRev_ != lib_.revision() || countsAnalysisRev_ != seenAnalysisRev_) {
     countsRev_ = lib_.revision();
+    countsAnalysisRev_ = seenAnalysisRev_;
     countAll_ = countRecent_ = countMissing_ = countPending_ = 0;
     std::map<int64_t, int> perFolder;
     const int64_t recent = nowSeconds() - kRecentSeconds;
@@ -861,29 +983,37 @@ void App::refreshVisible() {
   }
   std::string sig = std::to_string(lib_.revision()) + "|" + std::to_string(static_cast<int>(source_.kind)) + "|" +
                     std::to_string(source_.id) + "|" + source_.sub + "|" + search_ + "|" + format_ + "|" +
-                    std::to_string(static_cast<int>(sort_)) + (sortDesc_ ? "d" : "a");
+                    std::to_string(static_cast<int>(sort_)) + (sortDesc_ ? "d" : "a") +
+                    // (only this order follows the analysis)
+                    (sort_ == SortBy::Triangles ? "|" + std::to_string(seenAnalysisRev_) : std::string());
   if (sig == visibleSig_) return;
   visibleSig_ = std::move(sig);
   const std::string needle = search_;
-  visible_.clear();
+  // The models themselves, not their ids: the sort compares them without a
+  // look-up (and names lowered once each, not at every comparison).
+  struct Row {
+    const Asset* a;
+    std::string name;  // lowered, for the sort by name
+  };
+  std::vector<Row> rows;
   for (const Asset& a : lib_.assets()) {
     if (!inSource(a, source_)) continue;
     if (!format_.empty()) {
-      const bool match = format_ == "gltf" ? (a.ext == "gltf" || a.ext == "glb") : a.ext == format_;
+      const bool match = format_ == "gltf"   ? (a.ext == "gltf" || a.ext == "glb")
+                         : format_ == "step" ? (a.ext == "step" || a.ext == "stp")
+                                             : a.ext == format_;
       if (!match) continue;
     }
     if (!needle.empty() && !containsNoCase(a.name, needle) && !containsNoCase(a.path, needle)) continue;
-    visible_.push_back(a.id);
+    rows.push_back({&a, sort_ == SortBy::Name ? lower(a.name) : std::string()});
   }
-  auto key = [this](int64_t id) -> const Asset& { return *lib_.find(id); };
-  std::stable_sort(visible_.begin(), visible_.end(), [&](int64_t x, int64_t y) {
-    const Asset &a = key(x), &b = key(y);
+  std::stable_sort(rows.begin(), rows.end(), [&](const Row& x, const Row& y) {
+    const Asset &a = *x.a, &b = *y.a;
     bool less;
     switch (sort_) {
       case SortBy::Name: {
-        const std::string la = lower(a.name), lb = lower(b.name);
-        if (la == lb) return a.id < b.id;
-        less = la < lb;
+        if (x.name == y.name) return a.id < b.id;
+        less = x.name < y.name;
         return sortDesc_ ? !less : less;
       }
       case SortBy::Size:
@@ -901,6 +1031,9 @@ void App::refreshVisible() {
     }
     return sortDesc_ ? !less : less;
   });
+  visible_.clear();
+  visible_.reserve(rows.size());
+  for (const Row& r : rows) visible_.push_back(r.a->id);
 }
 
 const std::vector<FolderNode>& App::folderTree(int64_t folderId) {
@@ -1021,7 +1154,10 @@ std::vector<int64_t> App::selectedIds() const {
 
 double App::frameInterval() {
   // The 3D view moving by itself: smooth.
-  if (viewer_.turntable || viewer_.camera.animating() || viewerMax_ && viewer_.loading) return 1.0 / 60.0;
+  if (viewer_.turntable || viewer_.camera.animating() || viewerMax_ && viewer_.loading ||
+      (viewerAnimated() && (viewer_.anim.playing || viewer_.anim.scrubbing))) {
+    return 1.0 / 60.0;
+  }
   // Work going on that shows (pulses, the status dot, thumbnails arriving).
   if (viewer_.loading || !toasts_.empty() || scansInFlight_ > 0 || countPending_ > 0 || !analyzing_.empty() ||
       !thumbQueue_.empty() || jobs_->busy() > 0 || jobs_->hasPosted()) {
@@ -1099,7 +1235,7 @@ void App::frame() {
     const int n = lib_.excludeFolder(path);
     if (source_.kind == SourceKind::Folder && !source_.sub.empty() && pathInside(source_.sub, path)) source_.sub.clear();
     toast("Hid " + pathU8(u8(path).filename()) + ": " + std::to_string(n) + (n == 1 ? " model" : " models") +
-          " left the library (its eye in the sidebar brings it back)");
+          " left the library (Folders \"...\" > Hide & Show Folders brings it back)");
   }
   if (pendingDeleteSet_) {
     const ModelSet* s = lib_.findSet(pendingDeleteSet_);
@@ -1312,10 +1448,11 @@ void App::handleShortcuts() {
     frameViewer();
   }
   if (ImGui::IsKeyPressed(ImGuiKey_G, false)) viewer_.grid = !viewer_.grid, uiStateDirtyAt_ = ImGui::GetTime();
-  const ImGuiKey shadeKeys[5] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5};
-  for (int i = 0; i < 5; ++i) {
+  const ImGuiKey shadeKeys[3] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3};
+  const Shading shadeModes[3] = {Shading::Solid, Shading::SolidWire, Shading::Render};
+  for (int i = 0; i < 3; ++i) {
     if (ImGui::IsKeyPressed(shadeKeys[i], false) && !ImGui::GetIO().KeyCtrl) {
-      viewer_.shading = static_cast<Shading>(i);
+      viewer_.shading = shadeModes[i];
       uiStateDirtyAt_ = ImGui::GetTime();
     }
   }

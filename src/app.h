@@ -10,9 +10,11 @@
 #include <unordered_set>
 #include <vector>
 
+#include "animation.h"
 #include "camera.h"
 #include "jobs.h"
 #include "library.h"
+#include "matcaps.h"
 #include "renderer.h"
 #include "thumbs.h"
 #include "ui_style.h"
@@ -113,7 +115,17 @@ class App {
   void tabShortcuts();  // Ctrl+W, Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+1 (library)
   // The camera back on the whole model (its bounding sphere fills the view).
   void frameViewer();
+  void setViewerZUp(bool on);  // turns the shown mesh, frames it again
+  // Animation: cleared for a new model; moved on by the frame's time and
+  // the pose worked out when it changed; the bar under the 3D view.
+  void resetViewerAnim();
+  void updateViewerAnim(float dt);
+  void drawTimeline(ImVec2 pos, float width);
+  bool viewerAnimated() const { return viewer_.anim.rig && !viewer_.anim.rig->empty() && viewer_.mesh.skinVbo; }
+  void meshShown();            // after an upload: Z up applied, floor, grid, framing
   void removeFromLibrary(const std::vector<int64_t>& ids);
+  // A set's models that left the library, back in it (from the files the set keeps).
+  void restoreSet(int64_t setId);
   void deleteFiles(const std::vector<int64_t>& ids);
   void refreshVisible();
   const std::vector<FolderNode>& folderTree(int64_t folderId);
@@ -145,6 +157,7 @@ class App {
   void drawMultiInfo(const std::vector<int64_t>& ids);
   void drawStatusBar(ImVec2 pos, ImVec2 size);
   void drawSettingsPage(ImVec2 pos, ImVec2 size);
+  void drawMatcapSettings();  // Settings > Matcaps: pick the solid views' look, add your own
   void settingsFrame(float top);  // the Settings tab shown: the page instead of the library
   void drawInfo(ImVec2 pos, ImVec2 size);   // the details under / beside the view
   void syncViewerToSelection(bool shown);   // the view loads what's selected (a model or a set)
@@ -159,9 +172,12 @@ class App {
   // Sets.
   void setMenuItems(const std::vector<int64_t>& ids);  // "Add to Set" submenu
   void newSetFrom(const std::vector<int64_t>& ids);     // asks for the name (Ctrl+G: the selection)
+  void newSetIn(int64_t collectionId);  // a set in this collection (the selected models, or empty)
   void openSet(int64_t setId, int64_t fromCollection);  // its models in the grid
-  void setContextMenu(int64_t setId);                    // (inside a BeginPopup)
+  // (inside a BeginPopup) `inCollection`: the collection it's shown in; -1 the one shown in the grid
+  void setContextMenu(int64_t setId, int64_t inCollection = -1);
   void drawSetCards(const std::vector<int64_t>& setIds); // a collection's sets, above its models
+  void drawSetRows(const std::vector<int64_t>& setIds);  // the same as rows (the list view)
   bool splitter(const char* id, ImVec2 pos, ImVec2 size, bool vertical, float& value, float sign, float lo, float hi);
   void handleShortcuts();
   void beginDragAssets(int64_t id);
@@ -177,15 +193,26 @@ class App {
   std::unique_ptr<Jobs> jobs_;
   Renderer renderer_;
   std::unique_ptr<ThumbCache> thumbs_;
+  std::unique_ptr<MatcapLibrary> matcaps_;  // the user's matcaps (Settings > Matcaps)
+  // The library's thumbnails are drawn with this matcap ("" Clay): set when
+  // they're all made again with the view's one, so new ones match the rest.
+  std::string thumbMatcap_;
+  GLuint thumbMatcapTexture() { return matcaps_ ? matcaps_->texture(thumbMatcap_) : 0; }
+  void rebuildThumbnails(const std::string& matcap);  // every thumbnail made again, with this matcap
+  // Settings > Windows: Explorer's cached thumbnails of the library's files
+  // made again (in the background; one run at a time).
+  void refreshExplorerThumbnailsOfLibrary();
+  bool explorerRefreshing_ = false;
 
   // Browsing.
   Source source_;
   char search_[256] = "";
-  std::string format_;  // "" all, "fbx", "obj", "gltf" (glTF + GLB), "stl"
+  std::string format_;  // "" all, "fbx", "obj", "gltf" (glTF + GLB), "stl", "3mf", "ply", "dae", "3ds", "amf", "off"
   SortBy sort_ = SortBy::Added;
   bool sortDesc_ = true;
   ViewMode viewMode_ = ViewMode::Grid;
   float tileSize_ = 168.0f;  // px at 100 %
+  float listRowSize_ = 36.0f;  // the list's row height (its picture grows with it), px at 100 %
   std::vector<int64_t> visible_;
   uint64_t visibleKey_ = 0;
   std::string visibleSig_;
@@ -195,11 +222,22 @@ class App {
 
   // Counts for the sidebar (updated with the library).
   int countAll_ = 0, countRecent_ = 0, countMissing_ = 0, countPending_ = 0;
+  // The status bar's progress of building thumbnails: a batch starts when
+  // there's work, grows when more comes in meanwhile, ends when none is left.
+  int thumbBatchTotal_ = 0, thumbBatchLast_ = 0;
+  double thumbBatchStart_ = 0.0;
   std::vector<std::pair<int64_t, int>> folderCounts_;
-  uint64_t countsRev_ = 0;
+  uint64_t countsRev_ = 0, countsAnalysisRev_ = 0;
+  // The library's analysis revision as last caught up with (twice a second at most).
+  uint64_t seenAnalysisRev_ = 0;
+  double seenAnalysisAt_ = -1.0;
   std::vector<std::pair<int64_t, std::vector<FolderNode>>> folderTrees_;
   uint64_t treesRev_ = 0;
   std::unordered_set<std::string> expanded_;  // sidebar folder nodes open
+  // The folders' "..." menu > Hide & Show Folders: the tree shows the hidden
+  // subfolders too (dimmed), and every subfolder an eye that hides or shows
+  // it. Off, the hidden ones are out of sight (but kept: on again, they're back).
+  bool editFolderVisibility_ = false;
 
   // Selection: a set, the focused one (inspector, keyboard) and the anchor
   // for Shift ranges.
@@ -213,6 +251,7 @@ class App {
   struct PendingThumb {
     int64_t id;
     std::shared_ptr<RenderMesh> mesh;
+    double readyAt = 0.0;  // profileNowMs() when it was queued (CC_PROFILE)
   };
   std::vector<PendingThumb> thumbQueue_;
   int scansInFlight_ = 0;
@@ -230,7 +269,33 @@ class App {
     Shading shading = Shading::Solid;
     bool grid = true;
     bool ao = false;  // ambient occlusion in Solid / Edges (Render has it always)
+    std::string matcap;  // Solid / Edges look: a matcap's key ("" the built-in Clay)
     bool turntable = false;
+    bool zUp = false;  // models taken as Z up (CAD, most STL): turned to stand in this Y-up view
+    // The shown file's animation (FBX, glTF) and where its playback is.
+    struct Anim {
+      std::shared_ptr<Rig> rig;  // null: the model doesn't move
+      int clip = 0;
+      double time = 0.0;  // seconds into the clip
+      bool playing = false;
+      float speed = 1.0f;
+      bool loop = true;
+      std::vector<glm::mat4> palette;  // the pose at `time`
+      uint64_t poseSerial = 0;
+      int poseClip = -1;
+      double poseTime = -1.0;
+      bool poseZUp = false;
+      bool scrubbing = false;  // the playhead held (playback waits)
+      bool wasPlaying = false;
+    } anim;
+    // Where each file's animation was left (clip, time, paused or not):
+    // back on that file (another tab and back), it goes on from there.
+    struct AnimPlace {
+      int clip = 0;
+      double time = 0.0;
+      bool playing = true;
+    };
+    std::unordered_map<std::string, AnimPlace> animPlaces;  // by lowered path
     std::vector<float> drawnSig;  // what the picture in `target` was drawn from
     int hoverPart = -1, soloPart = -1;
     float floorY = 0.0f, gridStep = 1.0f;
@@ -248,6 +313,7 @@ class App {
   float inspectorW_ = 400.0f;
   float viewerFrac_ = 0.52f;
   bool infoHidden_ = false;  // the info under the 3D view folded away: the view takes the panel
+  int sideFolded_ = 0;  // sidebar sections folded: 1 models, 2 folders, 4 collections (and the sets)
   int infoFolded_ = 0;  // folded: inspector 1 geometry, 2 file, 4 collections; 8 the viewer's outliner
   bool sidebarOpen_ = true, inspectorOpen_ = true;
   bool viewerMax_ = false;  // the 3D view over the whole window (F11)
@@ -301,6 +367,7 @@ class App {
   std::vector<int64_t> newSetAssets_;  // go into the new set
   int64_t newSetCollection_ = 0;       // the collection shown when it was asked for
   bool newSetIntoCollection_ = true;   // put the set there, in place of these models
+  int64_t newSetShownCollection_ = 0;  // (the collection shown when it was asked for; 0 none)
   int64_t renameSet_ = 0;
   int64_t pendingDeleteSet_ = 0;
   std::vector<int64_t> confirmDelete_;

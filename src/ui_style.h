@@ -27,6 +27,7 @@ constexpr ImU32 warn = IM_COL32(200, 200, 200, 255);    // (still grey: a sign, 
 
 struct Fonts {
   ImFont* sans = nullptr;
+  ImFont* sansBold = nullptr;  // the same, emboldened (section headers)
   ImFont* mono = nullptr;
 };
 extern Fonts fonts;
@@ -47,8 +48,12 @@ float monoSize();   // numbers
 
 enum class Icon {
   Search, Grid, List, Folder, FolderPlus, Collection, Plus, Gear, User, Store, Clock, Box, Warning, Trash,
-  External, Reveal, Close, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Frame, Refresh, Import, Copy, Dots, Layers, Check, PanelLeft, PanelRight, Expand, Collapse, Eye, EyeOff
+  External, Reveal, Close, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Frame, Refresh, Import, Copy, Dots, Layers, Check, PanelLeft, PanelRight, Expand, Collapse, Eye, EyeOff,
+  Pencil, Minus, Sort, Filter, Play, Pause, SkipStart, SkipEnd, StepBack, StepForward, Loop
 };
+// Menu entries with an icon before the label (ImGui's MenuItem / BeginMenu otherwise).
+bool menuItem(const char* label, Icon icon, const char* shortcut = nullptr, bool selected = false, bool enabled = true);
+bool beginMenu(const char* label, Icon icon, bool enabled = true);
 void drawIcon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 color);
 
 // A square button with an icon; `on` keeps it lit.

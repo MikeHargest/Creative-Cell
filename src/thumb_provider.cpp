@@ -1,5 +1,7 @@
-// cc_thumbs.dll: Explorer's thumbnails of 3D files, drawn as the library
-// draws them (model_loader + soft_render). Windows loads it in an isolated
+// cc_thumbs.dll: Explorer's thumbnails of 3D files. A file in the library
+// gets the library's own picture (found by its fingerprint; only its first
+// and last bytes are read); any other one is drawn here as the library
+// draws it (model_loader + soft_render). Windows loads it in an isolated
 // process and hands it the file as a stream.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -16,12 +18,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "model_loader.h"
 #include "shell_ids.h"
 #include "soft_render.h"
+#include "stb/stb_image.h"
 #include "util.h"
 
 namespace {
@@ -40,9 +46,108 @@ std::string sniffExtension(const std::string& d) {
     if (84 + static_cast<uint64_t>(n) * 50 == d.size()) return ".stl";
   }
   if (d.rfind("solid", 0) == 0 && d.find("facet") < 4096) return ".stl";
+  if (d.compare(0, 13, "ISO-10303-21;") == 0) return ".step";
+  if (d.rfind("ply", 0) == 0 && (d.size() > 3 && (d[3] == '\n' || d[3] == '\r'))) return ".ply";
+  if (d.size() >= 6 && static_cast<unsigned char>(d[0]) == 0x4D && d[1] == 0x4D) return ".3ds";
+  if (d.rfind("PK", 0) == 0) return ".3mf";
+  {
+    const std::string head = d.substr(0, 4096);
+    if (head.find("<COLLADA") != std::string::npos) return ".dae";
+    if (head.find("<amf") != std::string::npos) return ".amf";
+    const size_t at = head.find_first_not_of(" \t\r\n");
+    if (at != std::string::npos && head.compare(at, 3, "OFF") == 0) return ".off";
+  }
   const size_t first = d.find_first_not_of(" \t\r\n");
   if (first != std::string::npos && d[first] == '{') return ".gltf";
   return ".obj";
+}
+
+// `n` bytes of the stream from `at`.
+bool readAt(IStream* s, uint64_t at, char* out, size_t n) {
+  LARGE_INTEGER li;
+  li.QuadPart = static_cast<LONGLONG>(at);
+  if (FAILED(s->Seek(li, STREAM_SEEK_SET, nullptr))) return false;
+  size_t got = 0;
+  while (got < n) {
+    ULONG g = 0;
+    const HRESULT hr = s->Read(out + got, static_cast<ULONG>(n - got), &g);
+    if (FAILED(hr) || g == 0) break;
+    got += g;
+  }
+  return got == n;
+}
+
+// The app's own thumbnail of this file, when it's in the library (found by
+// the fingerprint of its bytes: the stream has no path): the same picture
+// the library shows, matcap and all, without loading the model.
+bool libraryThumbnail(IStream* s, uint64_t size, std::vector<uint8_t>& rgba, int& w, int& h) {
+  const std::filesystem::path data = defaultDataDir();
+  if (data.empty() || size == 0) return false;
+  const size_t n = static_cast<size_t>(std::min<uint64_t>(size, kFingerprintSpan));
+  std::string head(n, '\0'), tail(n, '\0');
+  if (!readAt(s, 0, head.data(), n) || !readAt(s, size - n, tail.data(), n)) return false;
+  const uint64_t fp = contentFingerprint(size, head.data(), n, tail.data(), n);
+  long long id = 0;
+  {
+    std::ifstream ref(thumbRefFile(data, fp));
+    if (!(ref >> id) || id <= 0) return false;
+  }
+  std::string png;
+  {
+    std::ifstream f(data / L"thumbs" / (std::to_wstring(id) + L".png"), std::ios::binary);
+    if (!f) return false;
+    png.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  int comp = 0;
+  unsigned char* px = png.empty() ? nullptr
+                                  : stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(png.data()),
+                                                          static_cast<int>(png.size()), &w, &h, &comp, 4);
+  if (!px) return false;
+  rgba.assign(px, px + static_cast<size_t>(w) * h * 4);
+  stbi_image_free(px);
+  return w > 0 && h > 0;
+}
+
+// A top-down 32-bit DIB, BGRA premultiplied, of the RGBA picture (straight
+// alpha) shrunk to fit `cx` (each pixel the mean of the ones it covers; a
+// smaller picture than asked for is given as it is: Explorer scales it).
+HBITMAP toBitmap(const std::vector<uint8_t>& rgba, int w, int h, int cx) {
+  const float k = std::min(1.0f, static_cast<float>(cx) / std::max(w, h));
+  const int dw = std::max(1, static_cast<int>(w * k + 0.5f)), dh = std::max(1, static_cast<int>(h * k + 0.5f));
+  BITMAPINFO bmi = {};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = dw;
+  bmi.bmiHeader.biHeight = -dh;
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bmp) return nullptr;
+  uint8_t* out = static_cast<uint8_t*>(bits);
+  for (int y = 0; y < dh; ++y) {
+    const int y0 = y * h / dh, y1 = std::max(y0 + 1, (y + 1) * h / dh);
+    for (int x = 0; x < dw; ++x) {
+      const int x0 = x * w / dw, x1 = std::max(x0 + 1, (x + 1) * w / dw);
+      unsigned r = 0, g = 0, b = 0, a = 0, cnt = 0;
+      for (int sy = y0; sy < y1; ++sy) {
+        for (int sx = x0; sx < x1; ++sx) {
+          const uint8_t* s = &rgba[(static_cast<size_t>(sy) * w + sx) * 4];
+          r += s[0] * s[3] / 255u;
+          g += s[1] * s[3] / 255u;
+          b += s[2] * s[3] / 255u;
+          a += s[3];
+          ++cnt;
+        }
+      }
+      uint8_t* o = &out[(static_cast<size_t>(y) * dw + x) * 4];
+      o[0] = static_cast<uint8_t>(b / cnt);
+      o[1] = static_cast<uint8_t>(g / cnt);
+      o[2] = static_cast<uint8_t>(r / cnt);
+      o[3] = static_cast<uint8_t>(a / cnt);
+    }
+  }
+  return bmp;
 }
 
 class ThumbnailProvider : public IThumbnailProvider, public IInitializeWithStream {
@@ -81,13 +186,26 @@ class ThumbnailProvider : public IThumbnailProvider, public IInitializeWithStrea
     // The bytes, and the name if the stream knows it.
     STATSTG st = {};
     std::string ext;
+    const int want = std::clamp(static_cast<int>(cx), 16, 1024);
     if (SUCCEEDED(stream_->Stat(&st, STATFLAG_DEFAULT))) {
       if (st.pwcsName) {
         const wchar_t* dot = wcsrchr(st.pwcsName, L'.');
         if (dot) ext = lower(toUtf8(dot));
         CoTaskMemFree(st.pwcsName);
       }
+      // In the library: its picture (a big file isn't read at all).
+      std::vector<uint8_t> pic;
+      int w = 0, h = 0;
+      if (libraryThumbnail(stream_, st.cbSize.QuadPart, pic, w, h)) {
+        if (HBITMAP bmp = toBitmap(pic, w, h, want)) {
+          *bitmap = bmp;
+          if (alpha) *alpha = WTSAT_ARGB;
+          return S_OK;
+        }
+      }
       if (st.cbSize.QuadPart > kMaxBytes) return E_FAIL;
+      LARGE_INTEGER zero = {};
+      stream_->Seek(zero, STREAM_SEEK_SET, nullptr);  // (back to the start for the whole read)
     }
     std::string data;
     data.reserve(static_cast<size_t>(st.cbSize.QuadPart));
@@ -106,32 +224,13 @@ class ThumbnailProvider : public IThumbnailProvider, public IInitializeWithStrea
     if (!loadModelFromMemory(data, ext, model, error)) return E_FAIL;
     data.clear();
     data.shrink_to_fit();
-    const RenderMesh mesh = buildRenderMesh(model);
+    const RenderMesh mesh = buildRenderMesh(model, 40.0f, false);  // (no wireframe in a thumbnail)
     model = Model();
-    const int size = std::clamp(static_cast<int>(cx), 16, 1024);
+    // Not in the library: drawn here, as the library would in Clay.
     std::vector<uint8_t> rgba;
-    if (!renderThumbnailCpu(mesh, size, rgba)) return E_FAIL;
-
-    // A top-down 32-bit DIB, BGRA premultiplied.
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = -size;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!renderThumbnailCpu(mesh, want, rgba)) return E_FAIL;
+    HBITMAP bmp = toBitmap(rgba, want, want, want);
     if (!bmp) return E_OUTOFMEMORY;
-    uint8_t* out = static_cast<uint8_t*>(bits);
-    for (size_t i = 0; i < static_cast<size_t>(size) * size; ++i) {
-      const uint8_t* s = &rgba[i * 4];
-      const unsigned a = s[3];
-      out[i * 4 + 0] = static_cast<uint8_t>(s[2] * a / 255);
-      out[i * 4 + 1] = static_cast<uint8_t>(s[1] * a / 255);
-      out[i * 4 + 2] = static_cast<uint8_t>(s[0] * a / 255);
-      out[i * 4 + 3] = static_cast<uint8_t>(a);
-    }
     *bitmap = bmp;
     if (alpha) *alpha = WTSAT_ARGB;
     return S_OK;

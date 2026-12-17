@@ -52,6 +52,11 @@ void loadFonts() {
   cfg.FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
   fonts.sans = io.Fonts->AddFontFromFileTTF(fontPath("Inter-Medium.ttf").c_str(), textSize(), &cfg);
   if (!fonts.sans) fonts.sans = io.Fonts->AddFontDefault();
+  // (No bold file shipped: FreeType thickens the Medium cut.)
+  ImFontConfig bold = cfg;
+  bold.FontLoaderFlags |= ImGuiFreeTypeLoaderFlags_Bold;
+  fonts.sansBold = io.Fonts->AddFontFromFileTTF(fontPath("Inter-Medium.ttf").c_str(), textSize(), &bold);
+  if (!fonts.sansBold) fonts.sansBold = fonts.sans;
   fonts.mono = io.Fonts->AddFontFromFileTTF(fontPath("JetBrainsMono-Medium.ttf").c_str(), monoSize(), &cfg);
   if (!fonts.mono) fonts.mono = fonts.sans;
   io.FontDefault = fonts.sans;
@@ -342,7 +347,104 @@ void drawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float size, ImU32 color) {
       if (icon == Icon::EyeOff) L(-0.75f, 0.75f, 0.75f, -0.75f);
       break;
     }
+    case Icon::Pencil: {
+      // A pencil, tip down-left.
+      const ImVec2 body[] = {P(-0.45f, 0.85f), P(-0.85f, 0.85f), P(-0.85f, 0.45f), P(0.45f, -0.85f), P(0.85f, -0.45f)};
+      dl->AddPolyline(body, 5, color, t, ImDrawFlags_Closed);
+      L(0.2f, -0.6f, 0.6f, -0.2f);
+      break;
+    }
+    case Icon::Minus:
+      L(-0.7f, 0, 0.7f, 0);
+      break;
+    case Icon::Sort:
+      // Down arrow on the left, lines getting shorter on the right.
+      L(-0.55f, -0.8f, -0.55f, 0.8f);
+      L(-0.85f, 0.5f, -0.55f, 0.8f);
+      L(-0.25f, 0.5f, -0.55f, 0.8f);
+      L(0.05f, -0.6f, 0.85f, -0.6f);
+      L(0.05f, 0.0f, 0.6f, 0.0f);
+      L(0.05f, 0.6f, 0.35f, 0.6f);
+      break;
+    case Icon::Play:
+      dl->AddTriangleFilled(P(-0.5f, -0.75f), P(0.75f, 0.0f), P(-0.5f, 0.75f), color);
+      break;
+    case Icon::Pause:
+      dl->AddRectFilled(P(-0.6f, -0.7f), P(-0.15f, 0.7f), color, t * 0.5f);
+      dl->AddRectFilled(P(0.15f, -0.7f), P(0.6f, 0.7f), color, t * 0.5f);
+      break;
+    case Icon::SkipStart:
+      dl->AddRectFilled(P(-0.75f, -0.65f), P(-0.5f, 0.65f), color);
+      dl->AddTriangleFilled(P(0.7f, -0.65f), P(0.7f, 0.65f), P(-0.45f, 0.0f), color);
+      break;
+    case Icon::SkipEnd:
+      dl->AddRectFilled(P(0.5f, -0.65f), P(0.75f, 0.65f), color);
+      dl->AddTriangleFilled(P(-0.7f, -0.65f), P(0.45f, 0.0f), P(-0.7f, 0.65f), color);
+      break;
+    case Icon::StepBack:
+      L(0.25f, -0.55f, -0.3f, 0);
+      L(-0.3f, 0, 0.25f, 0.55f);
+      L(-0.55f, -0.55f, -0.55f, 0.55f);
+      break;
+    case Icon::StepForward:
+      L(-0.25f, -0.55f, 0.3f, 0);
+      L(0.3f, 0, -0.25f, 0.55f);
+      L(0.55f, -0.55f, 0.55f, 0.55f);
+      break;
+    case Icon::Loop:
+      // A rounded loop with an arrow on its top, going right.
+      R(-0.8f, -0.45f, 0.8f, 0.5f, 0.45f);
+      L(0.15f, -0.45f, -0.15f, -0.72f);
+      L(0.15f, -0.45f, -0.15f, -0.18f);
+      break;
+    case Icon::Filter: {
+      const ImVec2 f[] = {P(-0.85f, -0.75f), P(0.85f, -0.75f), P(0.15f, 0.05f), P(0.15f, 0.8f), P(-0.15f, 0.6f),
+                          P(-0.15f, 0.05f)};
+      dl->AddPolyline(f, 6, color, t, ImDrawFlags_Closed);
+      break;
+    }
   }
+}
+
+namespace {
+// The room an icon takes in a menu row: an em-ish of spaces (ImGui lays the
+// label out after it), the icon drawn there over them.
+const char* kMenuIconRoom = "      ";
+void drawMenuIcon(ImVec2 rowPos, Icon icon, bool enabled) {
+  const float h = ImGui::GetTextLineHeight();
+  const float w = ImGui::CalcTextSize(kMenuIconRoom).x;
+  const ImGuiWindow* win = ImGui::GetCurrentWindow();
+  const float x = rowPos.x + win->DC.MenuColumns.OffsetIcon;
+  drawIcon(ImGui::GetWindowDrawList(), icon, ImVec2(x + std::min(w, h) * 0.5f, rowPos.y + h * 0.5f), h * 0.85f,
+           enabled ? col::text2 : col::text3);
+}
+}  // namespace
+
+bool menuItem(const char* label, Icon icon, const char* shortcut, bool selected, bool enabled) {
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const bool r = ImGui::MenuItemEx(label, kMenuIconRoom, shortcut, selected, enabled);
+  drawMenuIcon(pos, icon, enabled);
+  return r;
+}
+
+bool beginMenu(const char* label, Icon icon, bool enabled) {
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const bool open = ImGui::BeginMenuEx(label, kMenuIconRoom, enabled);
+  // (drawn into the parent menu: BeginMenu that opened switched windows)
+  if (open) {
+    ImGuiWindow* child = ImGui::GetCurrentWindow();
+    ImGuiWindow* parent = child->ParentWindow;
+    if (parent) {
+      const float h = ImGui::GetTextLineHeight();
+      const float w = ImGui::CalcTextSize(kMenuIconRoom).x;
+      drawIcon(parent->DrawList, icon,
+               ImVec2(pos.x + parent->DC.MenuColumns.OffsetIcon + std::min(w, h) * 0.5f, pos.y + h * 0.5f), h * 0.85f,
+               enabled ? col::text2 : col::text3);
+    }
+  } else {
+    drawMenuIcon(pos, icon, enabled);
+  }
+  return open;
 }
 
 bool iconButton(const char* id, Icon icon, float size, bool on, const char* tip, bool enabled) {

@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <thumbcache.h>
 
 #include <filesystem>
 
@@ -68,7 +69,7 @@ bool registerShellIntegration(std::string& error) {
   for (const wchar_t* ext : kShellExtensions) {
     ok &= setString(std::wstring(ext) + L"\\OpenWithProgids", CC_PROGID, L"");
     ok &= setString(app + L"\\SupportedTypes", ext, L"");
-    ok &= setString(std::wstring(ext) + L"\\ShellEx\\" CC_THUMB_SHELLEX, nullptr, CC_THUMB_CLSID_STR);
+    if (!keepsOwnThumbnail(ext)) ok &= setString(std::wstring(ext) + L"\\ShellEx\\" CC_THUMB_SHELLEX, nullptr, CC_THUMB_CLSID_STR);
   }
   SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
   if (!ok) error = "Couldn't write to the registry.";
@@ -112,3 +113,40 @@ bool shellIntegrationByInstaller() {
 void openDefaultAppsSettings() {
   ShellExecuteW(nullptr, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
 }
+
+int refreshExplorerThumbnails(const std::vector<std::string>& utf8Paths, const std::function<bool()>& cancel) {
+  // (A worker thread: COM of its own.)
+  const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  IThumbnailCache* cache = nullptr;
+  int done = 0;
+  if (SUCCEEDED(CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&cache)))) {
+    // The sizes Explorer's views ask for (small / medium / large icons;
+    // extra large and the preview pane: 256).
+    const UINT sizes[] = {32, 96, 256};
+    for (const std::string& p : utf8Paths) {
+      if (cancel && cancel()) break;
+      const std::wstring w = toWide(p);
+      IShellItem* item = nullptr;
+      if (FAILED(SHCreateItemFromParsingName(w.c_str(), nullptr, IID_PPV_ARGS(&item)))) continue;
+      bool any = false;
+      for (UINT size : sizes) {
+        ISharedBitmap* bmp = nullptr;
+        // Drawn again and stored over what the cache held.
+        if (SUCCEEDED(cache->GetThumbnail(item, size, WTS_FORCEEXTRACTION, &bmp, nullptr, nullptr)) && bmp) {
+          bmp->Release();
+          any = true;
+        }
+      }
+      item->Release();
+      if (any) {
+        ++done;
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, w.c_str(), nullptr);  // (shown again)
+      }
+    }
+    cache->Release();
+  }
+  if (SUCCEEDED(init)) CoUninitialize();
+  return done;
+}
+
+void openDiskCleanup() { ShellExecuteW(nullptr, L"open", L"cleanmgr.exe", nullptr, nullptr, SW_SHOWNORMAL); }

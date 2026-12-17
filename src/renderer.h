@@ -12,6 +12,7 @@
 // A RenderMesh on the GPU.
 struct GpuMesh {
   GLuint vao = 0, vbo = 0, ebo = 0;
+  GLuint skinVbo = 0;  // an animated model's slots and weights (0: it doesn't move)
   std::vector<RenderMesh::Part> parts;
   glm::vec3 min{0.0f}, max{0.0f};
   size_t vertexCount = 0, indexCount = 0;
@@ -22,6 +23,9 @@ struct GpuMesh {
   void release();
 };
 void uploadMesh(const RenderMesh& mesh, GpuMesh& out);
+// The mesh turned a quarter about X in place: a Z-up model stands up in
+// this Y-up view (zToY), or back. Bounds follow; a new serial.
+void turnMeshUp(GpuMesh& m, bool zToY);
 
 // An offscreen picture: drawn multisampled, resolved into a texture that
 // ImGui shows (or that's read back for a thumbnail).
@@ -58,8 +62,14 @@ struct ViewParams {
   int highlightPart = -1;  // drawn lighter
   int soloPart = -1;       // only this one drawn
   bool ao = false;  // ambient occlusion in the solid views (Render has it always)
+  GLuint matcap = 0;  // the solid views' look from this matcap (0: the built-in Clay lighting)
   glm::vec3 background{0.06f};
   bool clearAlpha = false;  // transparent background (thumbnails)
+  // An animated model's pose: its slots' matrices (null: the rest pose), and
+  // a number that changes with them (the shadow is made again).
+  const glm::mat4* palette = nullptr;
+  int paletteSize = 0;
+  uint64_t poseSerial = 0;
 };
 
 class Renderer {
@@ -69,8 +79,8 @@ class Renderer {
   // Draws into the bound framebuffer (viewport already set).
   void draw(const GpuMesh& mesh, const ViewParams& p);
   // The model fit into a square picture from the 3/4 view, background
-  // transparent. Rows top to bottom.
-  bool thumbnail(const GpuMesh& mesh, int size, std::vector<uint8_t>& rgba);
+  // transparent. Rows top to bottom. `matcap`: its look (0: Clay).
+  bool thumbnail(const GpuMesh& mesh, int size, std::vector<uint8_t>& rgba, GLuint matcap = 0);
 
  private:
   // An offscreen buffer of one texture (+ depth) for the AO passes.
@@ -91,7 +101,11 @@ class Renderer {
   Pass aoGeom_, aoRaw_, aoBlur_;
   GLuint shadowFbo_ = 0, shadowTex_ = 0;
   glm::mat4 lightViewProj_{1.0f};
-  uint64_t shadowSerial_ = 0;
+  uint64_t shadowSerial_ = 0, shadowPose_ = 0;
+  GLuint paletteTex_ = 0;
+  int paletteW_ = 0, paletteH_ = 0;
+  // The pose's matrices into paletteTex_ (bound on unit 4); false: none (rest pose).
+  bool uploadPalette(const GpuMesh& m, const ViewParams& p);
   int shadowSolo_ = -2;
   float shadowFloor_ = 0.0f;
   GLuint gridVao_ = 0, gridVbo_ = 0;

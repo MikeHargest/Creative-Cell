@@ -30,6 +30,26 @@ void setDataDir(const std::filesystem::path& dir);
 const std::filesystem::path& dataDir();
 std::filesystem::path exeDir();
 
+// A file's quick identity, the same from its path (the app) and from its
+// bytes as a stream (Explorer's thumbnail handler, which gets no path): its
+// size and a hash of its first and last kFingerprintSpan bytes.
+constexpr size_t kFingerprintSpan = 64 * 1024;
+uint64_t contentFingerprint(uint64_t size, const void* head, size_t headLen, const void* tail, size_t tailLen);
+uint64_t fileFingerprint(const std::filesystem::path& p);  // 0: can't be read
+// Where the app's thumbnails are found by fingerprint: thumbs/byfile/<16 hex>,
+// a text file holding the asset's id (its picture: thumbs/<id>.png). `data`:
+// the data folder (Explorer's handler: the default one, not --data's).
+std::filesystem::path thumbRefFile(const std::filesystem::path& data, uint64_t fingerprint);
+std::filesystem::path defaultDataDir();  // %LOCALAPPDATA%\CreativeCell (not made)
+
+// Timings of the thumbnail work, for finding what's slow: with the
+// environment variable CC_PROFILE=1, one line per step appended to
+// <data>/thumb_profile.csv (t_ms since start, step, asset id, ms, bytes).
+// Any thread. Off: nothing is done.
+bool profiling();
+double profileNowMs();
+void profileRecord(const char* step, int64_t id, double ms, int64_t bytes = 0);
+
 // Windows shell.
 void revealInExplorer(const std::string& utf8Path);
 bool openWithDefaultApp(const std::string& utf8Path);

@@ -221,6 +221,7 @@ extern PFNDISPATCHCOMPUTE DispatchCompute;
 extern PFNBINDIMAGETEXTURE BindImageTexture;
 extern PFNMEMORYBARRIER Barrier;
 extern PFNBINDBUFFERBASE BindBufferBase;
+#define GL_MAP_READ_BIT 0x0001
 #define GL_MAP_WRITE_BIT 0x0002
 #define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
 typedef void* (APIENTRY* PFNMAPBUFFERRANGE)(GLenum, GLintptr, GLsizeiptr, GLbitfield);

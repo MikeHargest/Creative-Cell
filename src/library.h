@@ -71,8 +71,12 @@ class Library {
   const std::vector<WatchedFolder>& folders() const { return folders_; }
   const WatchedFolder* folder(int64_t id) const;
   const std::vector<Collection>& collections() const { return collections_; }
-  // Bumped by every change: views rebuild what they show when it moves.
+  // Bumped by every change but one: views rebuild what they show when it moves.
   uint64_t revision() const { return revision_; }
+  // The exception, bumped instead: a model's analysis (triangles, size, its
+  // error) came in. Many a second while a library is first read, and none
+  // of them moves a model, a folder or a name.
+  uint64_t analysisRevision() const { return analysisRevision_; }
 
   // A folder to watch. Inside one already watched: that one's id. Holding
   // watched ones: they're folded into it.
@@ -133,11 +137,26 @@ class Library {
   std::vector<int64_t> setMembers(int64_t setId) const;  // shown ones (not removed), by id
   int setSize(int64_t setId) const;
   std::vector<int64_t> setsOf(int64_t assetId) const;
-  // Sets inside collections.
+  // A set keeps each of its models' file path and name, so that one that
+  // left the library (its folder no longer watched or hidden, the file
+  // deleted) comes back in when its file does — or by restoreSet.
+  struct SetItem {
+    std::string path, name;
+  };
+  // Its models that aren't in the library now.
+  std::vector<SetItem> setItemsGone(int64_t setId) const;
+  // Sets inside collections. A set always lives in at least one: taking it
+  // out of its last one is refused (false), and deleting a collection
+  // deletes the sets that were only in it (their models stay).
   void addSetToCollection(int64_t collectionId, int64_t setId);
-  void removeSetFromCollection(int64_t collectionId, int64_t setId);
+  bool removeSetFromCollection(int64_t collectionId, int64_t setId);
   bool setInCollection(int64_t collectionId, int64_t setId) const;
   std::vector<int64_t> setsInCollection(int64_t collectionId) const;  // by name
+  int collectionCountOfSet(int64_t setId) const;
+  std::vector<int64_t> setsOnlyIn(int64_t collectionId) const;  // gone with it when it's deleted
+  // Sets in no collection (from before the rule) put into one named `name`
+  // (made when there's none of that name). How many moved.
+  int adoptLooseSets(const std::string& name);
 
   std::string setting(const std::string& key, const std::string& fallback = "") const;
   void setSetting(const std::string& key, const std::string& value);
@@ -163,9 +182,13 @@ class Library {
   std::vector<ModelSet> sets_;
   std::vector<std::string> excluded_;
   std::unordered_map<int64_t, std::unordered_set<int64_t>> setMembers_;      // set -> assets
+  std::unordered_map<int64_t, std::unordered_map<std::string, SetItem>> setItems_;  // set -> lowered path -> item
+  void keepSetItem(int64_t setId, const Asset& a);
+  void dropSetItems(const std::string& key);  // a file (its path lowered) out of every set's items
   std::unordered_map<int64_t, std::unordered_set<int64_t>> collectionSets_;  // collection -> sets
   std::unordered_map<std::string, std::string> settings_;
   uint64_t revision_ = 1;
+  uint64_t analysisRevision_ = 1;
 };
 
 // "E:\Models\a.fbx" — absolute, normalized, backslashes.

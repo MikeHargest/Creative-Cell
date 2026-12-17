@@ -25,7 +25,12 @@ class ThumbCache {
   // main thread) when its file isn't there or can't be read.
   GLuint get(int64_t id);
   // A picture just drawn: shown at once, written to disk in the background.
-  void put(int64_t id, std::vector<uint8_t> rgba);
+  // `source`: the model's file; Explorer's thumbnail of it then is this
+  // picture (found by the file's fingerprint, see thumbRefFile).
+  void put(int64_t id, std::vector<uint8_t> rgba, std::filesystem::path source = {});
+  // Thumbnails already on disk, made findable by their models' files (in
+  // the background); `done` runs on the main thread after.
+  void linkForExplorer(std::vector<std::pair<int64_t, std::filesystem::path>> files, std::function<void()> done);
   void forget(int64_t id);
   // Drops every texture and file.
   void clearAll();
