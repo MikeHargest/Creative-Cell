@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class Jobs;
@@ -33,7 +34,8 @@ class ThumbCache {
   void linkForExplorer(std::vector<std::pair<int64_t, std::filesystem::path>> files, std::function<void()> done);
   void forget(int64_t id);
   // Drops every texture and file.
-  void clearAll();
+  // (`keep`: the files of these stay: pictures set by hand.)
+  void clearAll(const std::unordered_set<int64_t>& keep = {});
   // Lets go of textures past the limit; call once per frame.
   void endFrame();
 

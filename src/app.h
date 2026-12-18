@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <atomic>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -24,7 +25,9 @@ struct GLFWwindow;
 constexpr const char* kAppVersion = CC_VERSION;
 
 // What the grid shows: the whole library, a part of it, a collection or a set.
-enum class SourceKind { All, Recent, Missing, Folder, Collection, Set };
+// Trash: the models taken out of the library (their files stay until it's
+// emptied: then they go to the Windows Recycle Bin).
+enum class SourceKind { All, Recent, Missing, Folder, Collection, Set, Trash };
 struct Source {
   SourceKind kind = SourceKind::All;
   int64_t id = 0;   // folder / collection / set
@@ -43,6 +46,19 @@ struct FolderNode {
   bool excluded = false;  // kept out of the library: shown dimmed, with a crossed-out eye
   std::vector<FolderNode> children;
 };
+
+// The formats the library reads, one entry each (glTF with GLB, STEP with
+// STP): Settings > Formats and the toolbar's format filter.
+struct FormatInfo {
+  const char* key;    // "fbx", "gltf", ...
+  const char* name;   // "FBX"
+  const char* exts;   // ".gltf .glb"
+  const char* about;  // what it carries
+};
+extern const FormatInfo kFormats[];
+extern const int kFormatCount;
+// An asset's `ext` ("glb") to its format's key ("gltf").
+std::string formatKeyOf(const std::string& ext);
 
 // A note at the bottom of the window for a few seconds; with Undo for removals.
 struct Toast {
@@ -79,6 +95,9 @@ class App {
   bool wantsQuit() const { return quit_; }
   // How soon the next frame is needed: 0 — not until an event (nothing moves).
   double frameInterval();
+  // Frames as fast as the GPU goes (Settings > Viewer: no vsync, the 3D view
+  // drawn every frame) while the view is on screen with a model in it.
+  bool uncappedFrames() const;
   // Window place / size, kept between runs.
   void saveWindowPlace();
   void restoreWindowPlace();
@@ -99,7 +118,25 @@ class App {
   void pumpAnalysis();
   void renderPendingThumbnails();
   void loadViewer(int64_t assetId);
-  void loadSetViewer(int64_t setId);  // the set's models side by side in the view
+  // The set's models side by side in the view (a set in place: put together
+  // where they are). `only`: just these of them (sorted; empty: all).
+  void loadSetViewer(int64_t setId, const std::vector<int64_t>& only = {});
+  // Break into Set: the model's objects (`byObjects`) or its loose parts,
+  // each written as a file in the library folder, and a set (in place) of
+  // them. In the background.
+  void breakIntoSet(int64_t assetId, bool byObjects);
+  // A model being broken apart, or models merged, for the status bar
+  // (written by its job).
+  struct BreakProgress {
+    std::string name;
+    bool merge = false;
+    // Breaking: 0 reading the file, 1 finding its parts, 2 writing them, 3 into the library.
+    // Merging: 0 reading the models (done / total), 2 writing, 3 into the library.
+    std::atomic<int> stage{0};
+    std::atomic<int> done{0}, total{0};
+  };
+  std::unordered_map<int64_t, std::shared_ptr<BreakProgress>> breaking_;  // by the model's id
+  std::vector<std::shared_ptr<BreakProgress>> merging_;
   void drawSetInfo(int64_t setId);     // the inspector's details of a set
   // A file outside the library in the viewer (the viewer-only window).
   void openInViewer(const std::string& path);
@@ -122,14 +159,34 @@ class App {
   void updateViewerAnim(float dt);
   void drawTimeline(ImVec2 pos, float width);
   bool viewerAnimated() const { return viewer_.anim.rig && !viewer_.anim.rig->empty() && viewer_.mesh.skinVbo; }
-  void meshShown();            // after an upload: Z up applied, floor, grid, framing
-  void removeFromLibrary(const std::vector<int64_t>& ids);
+  // After an upload: Z up applied (`turned`: the mesh is turned already),
+  // floor, grid, framing.
+  void meshShown(bool turned = false);
+  void removeFromLibrary(const std::vector<int64_t>& ids);  // into the Trash (Undo on the toast)
+  void restoreFromTrash(const std::vector<int64_t>& ids);
+  // Merge: the models' geometry as one model, each part where it is, a new
+  // file (the library folder); it goes into the sets and collections they
+  // were in, they into the Trash when asked. In the background.
+  void mergeModels(const std::vector<int64_t>& ids, const std::string& name, bool trashThem);
+  std::vector<int64_t> mergeAssets_;  // the Merge dialog's models (open while not empty)
+  bool mergeOpen_ = false;
+  bool mergeTrash_ = true;  // the dialog's "move the merged models to the Trash"
   // A set's models that left the library, back in it (from the files the set keeps).
   void restoreSet(int64_t setId);
   void deleteFiles(const std::vector<int64_t>& ids);
   void refreshVisible();
   const std::vector<FolderNode>& folderTree(int64_t folderId);
   bool inSource(const Asset& a, const Source& s) const;
+  // Settings > Formats: the formats the library shows (by `ext`, "glb" goes
+  // with "gltf", "stp" with "step"). A model of a format turned off stays in
+  // the library, out of sight; on again, it's back.
+  bool formatShown(const std::string& ext) const;
+  bool listed(const Asset& a) const { return !a.hidden && formatShown(a.ext); }
+  void setFormatShown(const std::string& key, bool shown);
+  std::unordered_set<std::string> hiddenFormats_;  // the keys of kFormats turned off
+  uint64_t formatsRev_ = 0;                         // bumped when they change
+  std::unordered_map<std::string, int> formatCounts_;  // Settings > Formats: models of each (by key)
+  uint64_t formatCountsRev_ = ~0ull;
   void toast(const std::string& text, std::vector<int64_t> undoUnhide = {});
   void saveUiState();
 
@@ -203,6 +260,21 @@ class App {
   // made again (in the background; one run at a time).
   void refreshExplorerThumbnailsOfLibrary();
   bool explorerRefreshing_ = false;
+  // Thumbnails set by hand from the view (the button under it): never drawn
+  // over by the automatic ones (kept by "Rebuild Thumbnails" too) until
+  // reset. Saved as "thumbs.custom", the ids with spaces between.
+  std::unordered_set<int64_t> customThumbs_;
+  // The models shown Z up (their files, lowered): each model's own switch.
+  std::unordered_set<std::string> zUpFiles_;
+  void saveCustomThumbs();
+  bool canThumbFromView(int64_t id) const;  // the view shows this asset, loaded
+  void thumbnailFromView(int64_t id);
+  void resetThumbnail(int64_t id);  // back to the automatic one
+  void forgetThumb(int64_t id);     // the picture gone (its file deleted), set by hand or not
+  bool thumbFrameHint_ = false;  // the button's hovered: the view shows what it takes
+  // The view's camera and look as drawn, for a picture `aspect` wide (w/h)
+  // whose height takes `fovY` degrees.
+  ViewParams viewerParams(float aspect, float fovY = 35.0f) const;
 
   // Browsing.
   Source source_;
@@ -221,7 +293,7 @@ class App {
   bool focusSearch_ = false;
 
   // Counts for the sidebar (updated with the library).
-  int countAll_ = 0, countRecent_ = 0, countMissing_ = 0, countPending_ = 0;
+  int countAll_ = 0, countRecent_ = 0, countMissing_ = 0, countPending_ = 0, countTrash_ = 0;
   // The status bar's progress of building thumbnails: a batch starts when
   // there's work, grows when more comes in meanwhile, ends when none is left.
   int thumbBatchTotal_ = 0, thumbBatchLast_ = 0;
@@ -234,10 +306,10 @@ class App {
   std::vector<std::pair<int64_t, std::vector<FolderNode>>> folderTrees_;
   uint64_t treesRev_ = 0;
   std::unordered_set<std::string> expanded_;  // sidebar folder nodes open
-  // The folders' "..." menu > Hide & Show Folders: the tree shows the hidden
-  // subfolders too (dimmed), and every subfolder an eye that hides or shows
-  // it. Off, the hidden ones are out of sight (but kept: on again, they're back).
-  bool editFolderVisibility_ = false;
+  // Settings > Watched Folders: the subfolder trees' nodes open there (apart
+  // from the sidebar's), each subfolder with an eye that hides or shows it.
+  std::unordered_set<std::string> settingsExpanded_;
+  std::unordered_set<int64_t> settingsFoldedRoots_;  // watched folders whose subfolders are folded away there
 
   // Selection: a set, the focused one (inspector, keyboard) and the anchor
   // for Shift ranges.
@@ -260,6 +332,10 @@ class App {
   struct Viewer {
     int64_t assetId = 0;
     int64_t setId = 0;  // a whole set shown, laid out on a table (assetId is 0 then)
+    std::vector<int64_t> setOnly;  // only these of its models (sorted; empty: all)
+    // A set being read: its models read so far (by the loading job), of how many.
+    std::shared_ptr<std::atomic<int>> setLoadDone;
+    int setLoadTotal = 0;
     std::atomic<uint64_t> token{0};  // a new one each load (read by the loading thread)
     bool loading = false;
     std::string error;
@@ -269,8 +345,13 @@ class App {
     Shading shading = Shading::Solid;
     bool grid = true;
     bool ao = false;  // ambient occlusion in Solid / Edges (Render has it always)
+    bool materials = true;  // the model's materials shown (when it has any)
+    int viewW = 0, viewH = 0;  // the 3D picture's size last drawn (pixels)
     std::string matcap;  // Solid / Edges look: a matcap's key ("" the built-in Clay)
     bool turntable = false;
+    // Free orbit (ZBrush, CAD): the view turns over the top and rolls, the
+    // floor not kept level. Kept between sessions.
+    bool freeOrbit = false;
     bool zUp = false;  // models taken as Z up (CAD, most STL): turned to stand in this Y-up view
     // The shown file's animation (FBX, glTF) and where its playback is.
     struct Anim {
@@ -297,6 +378,12 @@ class App {
     };
     std::unordered_map<std::string, AnimPlace> animPlaces;  // by lowered path
     std::vector<float> drawnSig;  // what the picture in `target` was drawn from
+    // The FPS counter: when the picture was drawn (the past second's), and
+    // the GPU's time for one draw (two time stamps, read when ready; -1: none yet).
+    std::deque<double> drawnAt;
+    unsigned int gpuQueries[2] = {0, 0};
+    bool gpuPending = false;
+    float gpuMs = -1.0f;
     int hoverPart = -1, soloPart = -1;
     float floorY = 0.0f, gridStep = 1.0f;
     double loadStarted = 0.0;
@@ -306,7 +393,50 @@ class App {
     ModelStats stats;     // from its load
     bool statsValid = false;
     int64_t fileSize = 0;
+    // The shown mesh's file as it was read (lowered path, size, date; the key
+    // empty: a set, or nothing): it's kept on the GPU when another is shown.
+    std::string meshKey;
+    int64_t meshSize = 0, meshMtime = 0;
+    // The preview shows the UV layout instead of the model (kept between
+    // runs): meanwhile models load with it (`uvRequested`: the load under
+    // way, or the shown one's, asked for it). Its view: `uvCenter` in UV
+    // space, `uvScale` picture pixels a unit (0: fit the square).
+    bool uvOpen = false;
+    bool uvRequested = false;
+    glm::vec2 uvCenter{0.5f};
+    float uvScale = 0.0f;
+    int uvPicture = -1;  // the picture under the square, in mesh.textures (-1: none)
+    RenderTarget uvTarget;
+    std::vector<float> uvSig;
+    // Loaded again for its UVs: the camera stays where it was (for this file).
+    bool keepCamera = false;
+    Camera keptCamera;
+    std::string keptCameraKey;
   } viewer_;
+
+  // Models shown before, still on the GPU (the latest last): back on one (its
+  // tab, its card) it's there at once, the camera where it was left. Up to a
+  // budget of video memory; the oldest go first.
+  struct CachedMesh {
+    std::string key;
+    int64_t size = 0, mtime = 0;
+    GpuMesh mesh;
+    bool zUp = false;  // the way it's turned
+    bool uvLayout = false;  // loaded with its UV layout
+    ModelStats stats;
+    std::shared_ptr<Rig> rig;
+    Camera camera;
+    size_t bytes = 0;
+  };
+  std::vector<CachedMesh> meshCache_;
+  void stashViewerMesh();                         // the shown mesh into the cache (or freed)
+  bool showCachedMesh(const std::string& path);   // from the cache into the view: false, not there
+  void trimMeshCache();
+  void startViewerAnim(std::shared_ptr<Rig> rig, const std::string& path);
+  // The preview's mode: the model, or its UVs (a model loaded without its
+  // UVs is loaded again with them, the camera kept).
+  void setUvOpen(bool on);
+  void reloadViewer();
 
   // Layout (px at 100 %), kept between runs.
   float sidebarW_ = 248.0f;
@@ -341,6 +471,9 @@ class App {
 
   // Import.
   bool copyOnImport_ = false;
+  bool showFps_ = true;       // Settings > Viewer: the FPS counter over the 3D view
+  bool uncappedFps_ = false;  // Settings > Viewer: no frame cap (see uncappedFrames)
+  int viewerDrawnFrame_ = -10;  // the ImGui frame the 3D view was last on screen
   std::string libraryDir_;
   std::vector<std::string> dropped_;
   bool dropHover_ = false;
@@ -365,7 +498,10 @@ class App {
   int64_t focusedSet_ = 0;  // a set card clicked in a collection: the view shows the set
   bool newSetOpen_ = false;
   std::vector<int64_t> newSetAssets_;  // go into the new set
-  int64_t newSetCollection_ = 0;       // the collection shown when it was asked for
+  // The collection it goes in: 0 none (a set on its own), kNewCollection a
+  // new one by the name typed in the dialog.
+  int64_t newSetCollection_ = 0;
+  static constexpr int64_t kNewCollection = -1;
   bool newSetIntoCollection_ = true;   // put the set there, in place of these models
   int64_t newSetShownCollection_ = 0;  // (the collection shown when it was asked for; 0 none)
   int64_t renameSet_ = 0;

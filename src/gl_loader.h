@@ -57,6 +57,9 @@ typedef ptrdiff_t GLintptr;
 #define GL_RGBA16F 0x881A
 #define GL_RGBA32F 0x8814
 #define GL_R16F 0x822D
+#ifndef GL_R32F
+#define GL_R32F 0x822E
+#endif
 #ifndef GL_RGB16F
 #define GL_RGB16F 0x881B
 #endif
@@ -252,6 +255,11 @@ typedef void (APIENTRY* PFNCOPYBUFFERSUBDATA)(GLenum, GLenum, GLintptr, GLintptr
 extern PFNCOPYBUFFERSUBDATA CopyBufferSubData;
 typedef void (APIENTRY* PFNBUFFERSUBDATA)(GLenum, GLintptr, GLsizeiptr, const void*);
 extern PFNBUFFERSUBDATA BufferSubData;
+// A buffer read back (a copy: unlike a mapping, the buffer stays in video memory).
+typedef void (APIENTRY* PFNGETBUFFERSUBDATA)(GLenum, GLintptr, GLsizeiptr, void*);
+extern PFNGETBUFFERSUBDATA GetBufferSubData;
+// NVIDIA's free video memory, in KB (GL_NVX_gpu_memory_info; 0 elsewhere).
+#define GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX 0x9049
 // Fences: when the GPU is done with what was asked so far.
 typedef struct __GLsync* GLsync;
 #define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117

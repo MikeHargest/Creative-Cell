@@ -72,6 +72,7 @@ endif()
 # the self-test links it too) ---
 add_library(cc_core STATIC
   src/model_loader.cpp
+  src/mesh_export.cpp
   src/animation.cpp
   src/formats.cpp
   src/step.cpp
@@ -80,6 +81,7 @@ add_library(cc_core STATIC
   src/util.cpp
   src/jobs.cpp
   src/soft_render.cpp
+  src/stb_impl.cpp
   third_party/ufbx/ufbx.c
   third_party/sqlite/sqlite3.c
 )
@@ -112,7 +114,6 @@ add_executable(creative_cell
   src/ole_drag.cpp
   src/shell_integration.cpp
   src/ui_viewer_mode.cpp
-  src/stb_impl.cpp
   src/window_frame.cpp
   installer/app.rc
   ${imgui_SOURCE_DIR}/imgui.cpp
@@ -138,15 +139,19 @@ endif()
 
 # --- Explorer's thumbnails of 3D files (a shell extension; the app
 # registers it from Settings > Windows) ---
-add_library(cc_thumbs SHARED src/thumb_provider.cpp src/thumb_provider.def src/stb_impl.cpp)
+add_library(cc_thumbs SHARED src/thumb_provider.cpp src/thumb_provider.def)
 target_link_libraries(cc_thumbs PRIVATE cc_core shlwapi)
 # A check of the DLL as Explorer uses it: thumbnail of a file to a PNG.
-add_executable(cc_thumbtest tests/thumbtest.cpp src/stb_impl.cpp)
+add_executable(cc_thumbtest tests/thumbtest.cpp)
 target_link_libraries(cc_thumbtest PRIVATE cc_core shlwapi)
 add_dependencies(cc_thumbtest cc_thumbs)
 
 # --- self-test: loaders and the library, no window ---
-add_executable(cc_selftest tests/selftest.cpp)
+add_executable(cc_selftest tests/selftest.cpp src/camera.cpp)  # (the camera: no GL in it)
 target_link_libraries(cc_selftest PRIVATE cc_core)
 enable_testing()
 add_test(NAME selftest COMMAND cc_selftest)
+
+# --- a heavy file's load: time and peak memory of each step, no window ---
+add_executable(cc_loadbench tests/loadbench.cpp)
+target_link_libraries(cc_loadbench PRIVATE cc_core psapi shell32)

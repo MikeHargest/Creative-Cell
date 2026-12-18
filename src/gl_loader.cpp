@@ -74,6 +74,7 @@ PFNQUERYCOUNTER QueryCounter = nullptr;
 PFNGETQUERYOBJECTUI64V GetQueryObjectui64v = nullptr;
 PFNCOPYBUFFERSUBDATA CopyBufferSubData = nullptr;
 PFNBUFFERSUBDATA BufferSubData = nullptr;
+PFNGETBUFFERSUBDATA GetBufferSubData = nullptr;
 PFNFENCESYNC FenceSync = nullptr;
 PFNCLIENTWAITSYNC ClientWaitSync = nullptr;
 PFNDELETESYNC DeleteSync = nullptr;
@@ -161,6 +162,7 @@ bool init() {
   load(GetQueryObjectui64v, "glGetQueryObjectui64v");
   load(CopyBufferSubData, "glCopyBufferSubData");
   load(BufferSubData, "glBufferSubData");
+  load(GetBufferSubData, "glGetBufferSubData");
   load(FenceSync, "glFenceSync");
   load(ClientWaitSync, "glClientWaitSync");
   load(DeleteSync, "glDeleteSync");

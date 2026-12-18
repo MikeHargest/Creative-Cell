@@ -154,7 +154,7 @@ void ThumbCache::forget(int64_t id) {
   std::filesystem::remove(file(id), ec);
 }
 
-void ThumbCache::clearAll() {
+void ThumbCache::clearAll(const std::unordered_set<int64_t>& keep) {
   for (auto& [id, e] : entries_) {
     if (e.tex) glDeleteTextures(1, &e.tex);
   }
@@ -163,7 +163,10 @@ void ThumbCache::clearAll() {
   generation_ = std::make_shared<int>(0);
   std::error_code ec;
   for (const auto& f : std::filesystem::directory_iterator(dir_, ec)) {
-    if (f.path().extension() == L".png") std::filesystem::remove(f.path(), ec);
+    if (f.path().extension() != L".png") continue;
+    const std::string stem = f.path().stem().string();
+    if (!stem.empty() && stem.size() < 19 && stem.find_first_not_of("0123456789") == std::string::npos && keep.count(std::stoll(stem))) continue;
+    std::filesystem::remove(f.path(), ec);
   }
   std::filesystem::remove_all(dir_ / L"byfile", ec);  // (made again with the pictures)
 }

@@ -18,16 +18,23 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <sstream>
 
 #include "cgltf/cgltf.h"
 #include "file_dialog.h"
+#include "mesh_export.h"
 #include "ole_drag.h"
 #include "scanner.h"
 #include "shell_integration.h"
 #include "util.h"
 
+
 namespace {
 constexpr int64_t kRecentSeconds = 7 * 24 * 3600;
+// Break into Set by loose parts: more than this are refused (a mesh that
+// falls into crumbs gives a set of dust, thousands of files). A file's
+// objects have no limit: someone made each of them.
+const size_t kMaxLooseParts = 2000;
 
 // The files a model needs next to it: a glTF's buffers and pictures, an
 // OBJ's material libraries (copied along when importing with copying).
@@ -123,11 +130,21 @@ bool App::init(GLFWwindow* window, const LaunchOptions& opts) {
     const Asset* a = lib_.find(id);
     if (a && !a->needsAnalysis() && a->error.empty()) {
       lib_.setAnalysisError(id, "", 0);  // analyzed_mtime 0: analyzed again
-      thumbs_->forget(id);
+      forgetThumb(id);  // (one set by hand, gone too: the automatic one)
     }
   };
 
   applyLibrarySettings();
+
+  // A file that couldn't be read for want of memory (other programs had it,
+  // or an older version asked too much): tried again, once a session.
+  {
+    std::vector<int64_t> retry;
+    for (const Asset& a : lib_.assets()) {
+      if (isOutOfMemoryError(a.error)) retry.push_back(a.id);
+    }
+    for (int64_t id : retry) lib_.setAnalysisError(id, "", 0);  // analyzed_mtime 0: analyzed again
+  }
 
   // Thumbnails made before Explorer's handler could find them by file: found
   // from now on (once, in the background).
@@ -211,16 +228,40 @@ void App::applyLibrarySettings() {
   if (viewer_.shading == Shading::Wire || viewer_.shading == Shading::Points) viewer_.shading = Shading::Solid;
   viewer_.grid = lib_.settingInt("viewer.grid", 1) != 0;
   viewer_.ao = lib_.settingInt("viewer.ao", 0) != 0;
+  viewer_.freeOrbit = lib_.settingInt("viewer.freeOrbit", 0) != 0;
+  viewer_.materials = lib_.settingInt("viewer.materials", 1) != 0;
+  showFps_ = lib_.settingInt("viewer.fps", 1) != 0;
+  uncappedFps_ = lib_.settingInt("viewer.uncapped", 0) != 0;
   viewer_.matcap = lib_.setting("viewer.matcap");
   thumbMatcap_ = lib_.setting("thumbs.matcap");
-  viewer_.zUp = lib_.settingInt("viewer.zUp", 0) != 0;
-  // A set always lives in a collection: ones from before that rule go into "Sets".
-  lib_.adoptLooseSets("Sets");
+  {
+    std::istringstream ids(lib_.setting("thumbs.custom"));
+    for (int64_t id = 0; ids >> id;) customThumbs_.insert(id);
+  }
+  {
+    // Z up, model by model (their files, lowered, a line each).
+    std::istringstream files(lib_.setting("viewer.zUpFiles"));
+    for (std::string f; std::getline(files, f);) {
+      if (!f.empty()) zUpFiles_.insert(f);
+    }
+  }
+  viewer_.uvOpen = lib_.settingInt("viewer.uv", 0) != 0;
   // Turned on from Settings: brought up to date (new formats get "Open with" too).
   if (shellIntegrationRegistered() && !shellIntegrationByInstaller()) {
     std::string ignored;
     registerShellIntegration(ignored);
   }
+  hiddenFormats_.clear();
+  {
+    const std::string saved = lib_.setting("library.hiddenFormats");
+    size_t at = 0;
+    while (at < saved.size()) {
+      const size_t comma = std::min(saved.find(',', at), saved.size());
+      if (comma > at) hiddenFormats_.insert(saved.substr(at, comma - at));
+      at = comma + 1;
+    }
+  }
+  ++formatsRev_;
   copyOnImport_ = lib_.settingInt("import.copy", 0) != 0;
   libraryDir_ = lib_.setting("import.dir", defaultLibraryDir());
   viewer_.camera.resetToIsometricView();
@@ -238,7 +279,11 @@ void App::shutdown() {
   if (jobs_) jobs_->stop();
   jobs_.reset();
   viewer_.mesh.release();
+  for (CachedMesh& c : meshCache_) c.mesh.release();
+  meshCache_.clear();
   viewer_.target.release();
+  viewer_.uvTarget.release();
+  if (viewer_.gpuQueries[0] && glx::DeleteQueries) glx::DeleteQueries(2, viewer_.gpuQueries);
   thumbs_.reset();
   matcaps_.reset();
   renderer_.shutdown();
@@ -263,9 +308,20 @@ void App::saveUiState() {
   lib_.setSetting("viewer.shading", std::to_string(static_cast<int>(viewer_.shading)));
   lib_.setSetting("viewer.grid", viewer_.grid ? "1" : "0");
   lib_.setSetting("viewer.ao", viewer_.ao ? "1" : "0");
+  lib_.setSetting("viewer.freeOrbit", viewer_.freeOrbit ? "1" : "0");
+  lib_.setSetting("viewer.materials", viewer_.materials ? "1" : "0");
+  lib_.setSetting("viewer.fps", showFps_ ? "1" : "0");
+  lib_.setSetting("viewer.uncapped", uncappedFps_ ? "1" : "0");
   lib_.setSetting("viewer.matcap", viewer_.matcap);
   lib_.setSetting("thumbs.matcap", thumbMatcap_);
-  lib_.setSetting("viewer.zUp", viewer_.zUp ? "1" : "0");
+  {
+    std::vector<std::string> files(zUpFiles_.begin(), zUpFiles_.end());
+    std::sort(files.begin(), files.end());
+    std::string s;
+    for (const std::string& f : files) s += f + "\n";
+    lib_.setSetting("viewer.zUpFiles", s);
+  }
+  lib_.setSetting("viewer.uv", viewer_.uvOpen ? "1" : "0");
   lib_.setSetting("import.copy", copyOnImport_ ? "1" : "0");
   lib_.setSetting("import.dir", libraryDir_);
   uiStateDirtyAt_ = 0.0;
@@ -521,7 +577,7 @@ void App::relinkMissing(int64_t id, const FileEntry& file) {
   if (!now) return;
   if (now != id) {
     // Merged into the entry the scan made for the file's new place.
-    thumbs_->forget(id);
+    forgetThumb(id);
     if (selection_.erase(id)) selection_.insert(now);
     if (focused_ == id) focused_ = now;
   }
@@ -543,8 +599,16 @@ void App::pumpAnalysis() {
     inFlight += a.size;
     const int64_t id = a.id, mtime = a.mtime, bytes = a.size;
     const std::string path = a.path;
+    const bool zUp = zUpFiles_.count(lower(normalizePath(path))) != 0;  // (its thumbnail stands so)
     const double queuedAt = profileNowMs();
-    jobs_->run([this, id, mtime, path, bytes, queuedAt] {
+    jobs_->run([this, id, mtime, path, bytes, queuedAt, zUp] {
+      // Below the window's priority (and so its helper threads): a big file
+      // read in the background doesn't make the view stutter. (The worker
+      // goes back to normal for the next job, which may be the view's.)
+      struct Lowered {
+        Lowered() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+        ~Lowered() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); }
+      } lowered;
       double t = profileNowMs();
       profileRecord("job_wait", id, t - queuedAt, bytes);
       Model model;
@@ -561,6 +625,7 @@ void App::pumpAnalysis() {
           profileRecord("build", id, profileNowMs() - t, static_cast<int64_t>(mesh->indices.size() / 3));
           t = profileNowMs();
           stats = modelStats(model, *mesh);
+          if (zUp) turnMeshUp(*mesh, true);  // (after the stats: they're the file's)
           profileRecord("stats", id, profileNowMs() - t);
         } catch (const std::bad_alloc&) {
           ok = false;
@@ -572,7 +637,7 @@ void App::pumpAnalysis() {
         if (!lib_.find(id) || error == kCancelled) return;
         if (!ok) {
           lib_.setAnalysisError(id, error, mtime);
-          thumbs_->forget(id);
+          if (!customThumbs_.count(id)) thumbs_->forget(id);
           return;
         }
         lib_.setAnalysis(id, stats, mtime);
@@ -610,7 +675,7 @@ void App::renderPendingThumbnails() {
     std::vector<uint8_t> rgba;
     const bool drawn = renderer_.thumbnail(g, ThumbCache::kSize, rgba, thumbMatcapTexture());
     profileRecord("draw_read", p.id, profileNowMs() - t);
-    if (drawn) {
+    if (drawn && !customThumbs_.count(p.id)) {  // (one set by hand stays)
       const Asset* a = lib_.find(p.id);
       thumbs_->put(p.id, std::move(rgba), a ? u8(a->path) : std::filesystem::path());
     }
@@ -618,12 +683,65 @@ void App::renderPendingThumbnails() {
   }
 }
 
+void App::saveCustomThumbs() {
+  std::vector<int64_t> ids(customThumbs_.begin(), customThumbs_.end());
+  std::sort(ids.begin(), ids.end());
+  std::string s;
+  for (int64_t id : ids) s += (s.empty() ? "" : " ") + std::to_string(id);
+  lib_.setSetting("thumbs.custom", s);
+}
+
+void App::forgetThumb(int64_t id) {
+  thumbs_->forget(id);
+  if (customThumbs_.erase(id)) saveCustomThumbs();
+}
+
+bool App::canThumbFromView(int64_t id) const {
+  const Viewer& v = viewer_;
+  if (id <= 0 || v.setId != 0 || v.loading || !v.mesh.valid() || v.viewW <= 0 || v.viewH <= 0) return false;
+  const Asset* a = lib_.find(id);
+  if (!a || a->missing) return false;
+  // (a library model in the side view, or its file in a tab of its own)
+  return v.assetId == id || (!v.path.empty() && lower(v.path) == lower(a->path));
+}
+
+void App::thumbnailFromView(int64_t id) {
+  if (!canThumbFromView(id)) return;
+  const Asset* a = lib_.find(id);
+  // The square in the middle of the view: as tall as it when it's wider
+  // than tall, else as wide.
+  const Viewer& v = viewer_;
+  float fovY = 35.0f;
+  if (v.viewW < v.viewH) {
+    fovY = glm::degrees(2.0f * std::atan(std::tan(glm::radians(35.0f) * 0.5f) * v.viewW / v.viewH));
+  }
+  ViewParams p = viewerParams(1.0f, fovY);
+  std::vector<uint8_t> rgba;
+  if (!renderer_.snapshot(v.mesh, p, ThumbCache::kSize, rgba)) {
+    toast("Couldn't draw the thumbnail");
+    return;
+  }
+  thumbs_->put(id, std::move(rgba), u8(a->path));
+  customThumbs_.insert(id);
+  saveCustomThumbs();
+  toast("Thumbnail set from the view");
+}
+
+void App::resetThumbnail(int64_t id) {
+  if (!customThumbs_.erase(id)) return;
+  saveCustomThumbs();
+  // Analyzed again: the automatic picture is drawn then.
+  if (lib_.find(id)) lib_.setAnalysisError(id, "", 0);
+  toast("Thumbnail back to the automatic one");
+}
+
 void App::loadViewer(int64_t id) {
   if (id == viewer_.assetId && viewer_.setId == 0) return;
   viewer_.assetId = id;
   viewer_.setId = 0;
+  viewer_.setOnly.clear();
   ++viewer_.token;
-  viewer_.mesh.release();
+  stashViewerMesh();
   resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
@@ -649,12 +767,13 @@ void App::loadViewer(int64_t id) {
   startViewerLoad(a->path, id, a->mtime);
 }
 
-void App::loadSetViewer(int64_t setId) {
-  if (viewer_.setId == setId && viewer_.assetId == 0) return;
+void App::loadSetViewer(int64_t setId, const std::vector<int64_t>& only) {
+  if (viewer_.setId == setId && viewer_.assetId == 0 && viewer_.setOnly == only) return;
   viewer_.assetId = 0;
   viewer_.setId = setId;
+  viewer_.setOnly = only;
   ++viewer_.token;
-  viewer_.mesh.release();
+  stashViewerMesh();
   resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
@@ -662,59 +781,49 @@ void App::loadSetViewer(int64_t setId) {
   viewer_.statsValid = false;
   const ModelSet* s = lib_.findSet(setId);
   if (!s) return;
+  const bool inPlace = s->inPlace;
   std::vector<std::string> paths, names;
+  std::vector<int64_t> sizes;
+  // A set: its models as their files have them. One in place (the parts of
+  // one model) stands Z up when its parts do (they follow their model).
+  bool allZUp = true;
   for (int64_t id : lib_.setMembers(setId)) {
+    if (!only.empty() && !std::binary_search(only.begin(), only.end(), id)) continue;
     const Asset* a = lib_.find(id);
     if (!a || a->missing) continue;
     paths.push_back(a->path);
     names.push_back(a->name);
+    sizes.push_back(a->size);
+    allZUp &= zUpFiles_.count(lower(normalizePath(a->path))) != 0;
   }
+  viewer_.zUp = inPlace && allZUp && !paths.empty();
   if (paths.empty()) {
     viewer_.error = "This set has no models to show.";
     return;
   }
   viewer_.path.clear();
   viewer_.loading = true;
+  viewer_.uvRequested = false;  // (a set has no UV view)
   viewer_.loadStarted = glfwGetTime();
   const uint64_t token = viewer_.token;
-  // Each model loaded in turn (one in memory as a Model at a time), then all
-  // laid out on the table as one mesh.
+  auto doneCount = std::make_shared<std::atomic<int>>(0);
+  viewer_.setLoadDone = doneCount;
+  viewer_.setLoadTotal = static_cast<int>(paths.size());
+  // Its models read several at a time (all the workers but one; no more
+  // than so many bytes of files at once), then all as one mesh: on the
+  // table, or in place.
+  const int threads = std::max(1, jobs_->threads() - 1);
   jobs_->run(
-      [this, token, paths, names] {
-        auto mesh = std::make_shared<RenderMesh>();
-        ModelStats total;
-        bool metric = true;
-        int shown = 0, failed = 0;
+      [this, token, paths, names, sizes, inPlace, threads, doneCount] {
+        auto cancel = [this, token] { return stopping_ || viewer_.token != token; };
+        SetLoad load = loadModelsAsParts(paths, sizes, names, inPlace, threads, 768ll << 20, doneCount.get(), cancel);
+        if (cancel()) return;
+        auto mesh = std::make_shared<RenderMesh>(std::move(load.mesh));
+        const ModelStats total = load.total;
+        const int failed = load.failed;
         std::string error;
-        try {
-          std::vector<RenderMesh> meshes;
-          std::vector<std::string> shownNames;
-          for (size_t i = 0; i < paths.size(); ++i) {
-            if (stopping_ || viewer_.token != token) return;
-            Model model;
-            std::string err;
-            if (!loadModel(paths[i], model, err, [this, token] { return stopping_ || viewer_.token != token; })) {
-              ++failed;
-              continue;
-            }
-            meshes.push_back(buildRenderMesh(model));
-            const ModelStats st = modelStats(model, meshes.back());
-            total.triangles += st.triangles;
-            total.vertices += st.vertices;
-            total.materials += st.materials;
-            metric &= st.metric;
-            shownNames.push_back(names[i]);
-            ++shown;
-          }
-          *mesh = layoutOnTable(meshes, shownNames);
-        } catch (const std::bad_alloc&) {
-          *mesh = RenderMesh();
-          error = "Not enough memory to show the whole set.";
-        }
-        total.parts = shown;
-        total.size = mesh->max - mesh->min;
-        total.metric = metric && shown > 0;
-        if (error.empty() && shown == 0) error = "None of the set's models could be read.";
+        if (load.outOfMemory) error = "Not enough memory to show the whole set.";
+        else if (total.parts == 0) error = "None of the set's models could be read.";
         jobs_->post([this, token, mesh, total, error, failed] {
           if (token != viewer_.token) return;
           viewer_.loading = false;
@@ -733,11 +842,217 @@ void App::loadSetViewer(int64_t setId) {
       true);
 }
 
+void App::breakIntoSet(int64_t assetId, bool byObjects) {
+  if (libraryUnavailable_) {
+    toast("The library isn't open, so nothing can be added to it");
+    return;
+  }
+  const Asset* a = lib_.find(assetId);
+  if (!a || a->missing || breaking_.count(assetId)) return;  // (its progress: the status bar)
+  const std::string path = a->path, name = a->name, dest = libraryDir_;
+  const bool zUp = zUpFiles_.count(lower(normalizePath(path))) != 0;
+  auto progress = std::make_shared<BreakProgress>();
+  progress->name = name;
+  breaking_[assetId] = progress;
+  jobs_->run([this, assetId, byObjects, path, name, dest, zUp, progress] {
+    std::vector<std::string> written;
+    std::string error;
+    try {
+      Model model;
+      if (!loadModel(path, model, error, [this] { return stopping_.load(); })) {
+        if (error.empty()) error = "Couldn't read the file.";
+      } else {
+        progress->stage = 1;
+        std::vector<SubMesh> parts;
+        if (byObjects) {
+          int n = 0;
+          for (SubMesh& m : model.meshes) {
+            ++n;
+            if (m.indices.empty()) continue;
+            if (m.name.empty()) m.name = name + " " + std::to_string(n);
+            parts.push_back(std::move(m));
+          }
+        } else {
+          for (const SubMesh& m : model.meshes) {
+            bool tooMany = false;
+            size_t count = 0;
+            const size_t room = kMaxLooseParts - std::min(kMaxLooseParts, parts.size());
+            std::vector<SubMesh> loose = splitLooseParts(m, m.name.empty() || model.meshes.size() == 1 ? name : m.name,
+                                                         room, tooMany, count);
+            if (tooMany) {
+              error = "Over " + std::to_string(kMaxLooseParts) + " loose parts: it falls into crumbs (try by objects).";
+              break;
+            }
+            for (SubMesh& p : loose) parts.push_back(std::move(p));
+          }
+        }
+        const bool metric = model.metric;
+        model = Model();  // (its memory goes before the files are written)
+        if (error.empty() && parts.size() < 2) {
+          error = byObjects ? "It's one object: nothing to break apart (try loose parts)."
+                            : "It's all one piece: nothing to break apart.";
+        }
+        if (error.empty()) {
+          // Files in "<model> parts" in the library folder; meters (FBX,
+          // glTF...) as GLB, files without a unit (STL, OBJ...) as STL.
+          const char* ext = metric ? ".glb" : ".stl";
+          std::error_code ec;
+          std::filesystem::create_directories(u8(dest), ec);
+          const std::filesystem::path dir = freeName(u8(dest), u8(fileNameFor(name, "Model") + " parts"));
+          std::filesystem::create_directories(dir, ec);
+          if (ec) error = "Couldn't make the folder " + pathU8(dir);
+          progress->total = static_cast<int>(parts.size());
+          progress->stage = 2;
+          for (size_t i = 0; i < parts.size() && error.empty(); ++i) {
+            if (stopping_) return;
+            const std::string base = fileNameFor(parts[i].name, "Part " + std::to_string(i + 1));
+            const std::filesystem::path file = freeName(dir, u8(base + ext));
+            const bool ok = metric ? writeGlb(file, parts[i], error) : writeStl(file, parts[i], error);
+            if (ok) written.push_back(pathU8(file));
+            parts[i] = SubMesh();
+            progress->done = static_cast<int>(i + 1);
+          }
+          progress->stage = 3;
+        }
+      }
+    } catch (const std::bad_alloc&) {
+      error = "Not enough memory to break this model apart.";
+    }
+    jobs_->post([this, assetId, name, written, error, zUp] {
+      breaking_.erase(assetId);
+      if (!error.empty() && error != kCancelled) toast("Couldn't break \"" + name + "\" apart: " + error);
+      if (written.empty()) return;
+      std::vector<int64_t> ids;
+      for (const std::string& f : written) {
+        FileEntry e;
+        if (!statFile(f, e)) continue;
+        ids.push_back(lib_.addFile(e));
+        if (zUp) zUpFiles_.insert(lower(normalizePath(f)));  // (they stand as their model does)
+      }
+      if (zUp) uiStateDirtyAt_ = ImGui::GetTime();
+      if (ids.empty()) return;
+      const int64_t sid = lib_.createSet(name);
+      lib_.addToSet(sid, ids);
+      lib_.setSetInPlace(sid, true);
+      openSet(sid, 0);
+      toast("\"" + name + "\" broken into " + std::to_string(ids.size()) + " parts: the set \"" + name + "\"");
+    });
+  });
+}
+
+void App::mergeModels(const std::vector<int64_t>& ids, const std::string& name, bool trashThem) {
+  if (libraryUnavailable_) {
+    toast("The library isn't open, so nothing can be added to it");
+    return;
+  }
+  std::vector<std::string> paths;
+  std::vector<int64_t> merged;
+  bool allZUp = true;
+  for (int64_t id : ids) {
+    const Asset* a = lib_.find(id);
+    if (!a || a->missing) continue;
+    paths.push_back(a->path);
+    merged.push_back(id);
+    allZUp &= zUpFiles_.count(lower(normalizePath(a->path))) != 0;
+  }
+  if (paths.size() < 2) {
+    toast("Pick two models or more to merge");
+    return;
+  }
+  // The new file: next to the first model when that's in the library folder
+  // (a broken-apart model's parts), else in the library folder itself.
+  std::string dest = libraryDir_;
+  if (pathInside(paths[0], libraryDir_)) dest = pathU8(u8(paths[0]).parent_path());
+  auto progress = std::make_shared<BreakProgress>();
+  progress->name = name;
+  progress->merge = true;
+  progress->total = static_cast<int>(paths.size());
+  merging_.push_back(progress);
+  jobs_->run([this, paths, merged, name, dest, trashThem, allZUp, progress] {
+    std::string error, written;
+    try {
+      // Every model's meshes, as they are in their files, into one mesh.
+      SubMesh one;
+      one.name = name;
+      bool normals = true, metric = true, plain = true;
+      for (size_t i = 0; i < paths.size() && error.empty(); ++i) {
+        Model model;
+        std::string err;
+        if (!loadModel(paths[i], model, err, [this] { return stopping_.load(); })) {
+          error = err == kCancelled ? err : "Couldn't read " + pathU8(u8(paths[i]).filename()) + ": " + err;
+          break;
+        }
+        metric &= model.metric;
+        plain &= !model.metric;
+        for (const SubMesh& m : model.meshes) {
+          const uint32_t base = static_cast<uint32_t>(one.positions.size());
+          one.positions.insert(one.positions.end(), m.positions.begin(), m.positions.end());
+          for (uint32_t k : m.indices) one.indices.push_back(base + k);
+          normals &= m.cornerNormals.size() == m.indices.size();
+          if (normals) one.cornerNormals.insert(one.cornerNormals.end(), m.cornerNormals.begin(), m.cornerNormals.end());
+        }
+        progress->done = static_cast<int>(i + 1);
+      }
+      if (!normals) one.cornerNormals.clear();  // (some had none: worked out by the viewer, for all)
+      if (error.empty() && !metric && !plain) {
+        error = "Some are in meters and some in file units: they can't be put in one file as they are.";
+      }
+      if (error.empty() && one.indices.empty()) error = "There's nothing to merge.";
+      if (error.empty()) {
+        progress->stage = 2;
+        std::error_code ec;
+        std::filesystem::create_directories(u8(dest), ec);
+        const std::filesystem::path file = freeName(u8(dest), u8(fileNameFor(name, "Merged") + (metric ? ".glb" : ".stl")));
+        if (metric ? writeGlb(file, one, error) : writeStl(file, one, error)) written = pathU8(file);
+        progress->stage = 3;
+      }
+    } catch (const std::bad_alloc&) {
+      error = "Not enough memory to merge these models.";
+    }
+    jobs_->post([this, merged, name, written, error, trashThem, allZUp, progress] {
+      merging_.erase(std::remove(merging_.begin(), merging_.end(), progress), merging_.end());
+      if (!error.empty() && error != kCancelled) toast("Couldn't merge: " + error);
+      FileEntry e;
+      if (written.empty() || !statFile(written, e)) return;
+      const int64_t id = lib_.addFile(e);
+      if (allZUp) {
+        zUpFiles_.insert(lower(normalizePath(written)));  // (it stands as its parts did)
+        uiStateDirtyAt_ = ImGui::GetTime();
+      }
+      // Where the parts were, it is: their sets (in their place, when they
+      // go to the Trash) and their collections.
+      for (const ModelSet& s : std::vector<ModelSet>(lib_.sets())) {
+        const bool had = std::any_of(merged.begin(), merged.end(), [&](int64_t m) { return lib_.inSet(s.id, m); });
+        if (!had) continue;
+        lib_.addToSet(s.id, {id});
+        if (trashThem) lib_.removeFromSet(s.id, merged);
+      }
+      for (const Collection& c : std::vector<Collection>(lib_.collections())) {
+        const bool had = std::any_of(merged.begin(), merged.end(), [&](int64_t m) { return lib_.inCollection(c.id, m); });
+        if (had) lib_.addToCollection(c.id, {id});
+      }
+      if (trashThem) {
+        lib_.setHidden(merged, true);
+        for (int64_t m : merged) selection_.erase(m);
+      }
+      refreshVisible();
+      selection_.clear();
+      selection_.insert(id);
+      focused_ = anchor_ = id;
+      scrollToFocus_ = true;
+      toast("Merged " + std::to_string(merged.size()) + " models into \"" + name + "\"" +
+                (trashThem ? " (they're in the Trash)" : ""),
+            trashThem ? merged : std::vector<int64_t>());
+    });
+  });
+}
+
 void App::openInViewer(const std::string& path) {
   viewer_.setId = 0;
+  viewer_.setOnly.clear();
   viewer_.assetId = -1;  // (a file outside the library)
   ++viewer_.token;
-  viewer_.mesh.release();
+  stashViewerMesh();
   resetViewerAnim();
   viewer_.error.clear();
   viewer_.hoverPart = viewer_.soloPart = -1;
@@ -768,81 +1083,270 @@ void App::openInViewer(const std::string& path) {
 }
 
 void App::startViewerLoad(const std::string& path, int64_t id, int64_t mtime) {
+  viewer_.zUp = zUpFiles_.count(lower(normalizePath(path))) != 0;  // (this model's own)
+  if (showCachedMesh(path)) return;
   viewer_.loading = true;
   viewer_.loadStarted = glfwGetTime();
   const uint64_t token = viewer_.token;
+  // The file as it's read now: the key it's kept under after.
+  FileEntry e;
+  const bool stated = statFile(path, e);
+  const std::string key = stated ? lower(normalizePath(path)) : std::string();
+  const int64_t fileSize = stated ? e.size : 0, fileMtime = stated ? e.mtime : 0;
+  const bool zUp = viewer_.zUp;  // turned here (the GPU's copy isn't touched after)
+  const bool uvs = viewer_.uvOpen;  // (its UV layout: only while the UV window is open)
+  viewer_.uvRequested = uvs;
   jobs_->run(
-      [this, token, id, path, mtime] {
+      [this, token, id, path, mtime, key, fileSize, fileMtime, zUp, uvs] {
         Model model;
         std::string error;
         auto mesh = std::make_shared<RenderMesh>();
         // Another model picked meanwhile: this one gives up halfway.
-        // (with its animation: the viewer plays it)
+        // (with its animation: the viewer plays it; and its materials)
         bool ok = loadModel(
-            path, model, error, [this, token] { return stopping_ || viewer_.token != token; }, true);
+            path, model, error, [this, token] { return stopping_ || viewer_.token != token; }, true, true, uvs);
         ModelStats stats;
         if (ok) {
           try {
             *mesh = buildRenderMesh(model);
             stats = modelStats(model, *mesh);
+            if (zUp) turnMeshUp(*mesh, true);  // (after the stats: they're the file's)
           } catch (const std::bad_alloc&) {
             ok = false;
             error = "Not enough memory to open this file.";
           }
         }
         std::shared_ptr<Rig> rig = ok && !mesh->skinSlots.empty() ? model.rig : nullptr;
-        jobs_->post([this, token, id, path, mtime, ok, error, stats, mesh, rig] {
+        jobs_->post([this, token, id, path, mtime, ok, error, stats, mesh, rig, key, fileSize, fileMtime, zUp] {
           if (token != viewer_.token) return;
           viewer_.loading = false;
           if (!ok) {
             viewer_.error = error;
             return;
           }
+          trimMeshCache();  // (room made first when video memory is short)
           uploadMesh(*mesh, viewer_.mesh);
-          if (rig && viewer_.mesh.skinVbo) {
-            viewer_.anim.rig = rig;
-            viewer_.anim.playing = true;  // (an animated file starts moving)
-            // Seen before (another tab and back): where it was left, paused or not.
-            const auto place = viewer_.animPlaces.find(lower(normalizePath(path)));
-            if (place != viewer_.animPlaces.end()) {
-              viewer_.anim.clip = std::clamp(place->second.clip, 0, static_cast<int>(rig->clips.size()) - 1);
-              viewer_.anim.time = std::clamp(place->second.time, 0.0,
-                                             static_cast<double>(rig->clips[viewer_.anim.clip].duration));
-              viewer_.anim.playing = place->second.playing;
-            }
-          }
+          viewer_.meshKey = key;
+          viewer_.meshSize = fileSize;
+          viewer_.meshMtime = fileMtime;
+          startViewerAnim(rig, path);
           viewer_.stats = stats;
           viewer_.statsValid = true;
-          // The same load serves the library when it wasn't analyzed yet.
+          // The same load serves the library when it wasn't analyzed yet, or
+          // its analysis failed (as when the memory was short then).
+          bool turned = zUp;
           const Asset* a = id > 0 ? lib_.find(id) : nullptr;
-          if (a && a->needsAnalysis() && a->mtime == mtime && !analyzing_.count(id)) {
+          if (a && (a->needsAnalysis() || !a->error.empty()) && a->mtime == mtime && !analyzing_.count(id)) {
             lib_.setAnalysis(id, stats, mtime);
+            // (the library's picture stands as the model does in the view: its own Z up)
+            const bool auto_ = !customThumbs_.count(id);  // (one set by hand stays)
             std::vector<uint8_t> rgba;
-            if (renderer_.thumbnail(viewer_.mesh, ThumbCache::kSize, rgba, thumbMatcapTexture())) {
+            if (auto_ && renderer_.thumbnail(viewer_.mesh, ThumbCache::kSize, rgba, thumbMatcapTexture())) {
               thumbs_->put(id, std::move(rgba), u8(a->path));
             }
           }
-          meshShown();  // (after the thumbnail: the library's pictures stay as the file is)
+          meshShown(turned);
+          // Loaded again (for its UVs): the camera where it was.
+          if (viewer_.keepCamera && viewer_.keptCameraKey == key && zUp == viewer_.zUp) viewer_.camera = viewer_.keptCamera;
+          viewer_.keepCamera = false;
         });
       },
       true);
 }
 
-void App::meshShown() {
-  if (viewer_.zUp) turnMeshUp(viewer_.mesh, true);
+void App::startViewerAnim(std::shared_ptr<Rig> rig, const std::string& path) {
+  if (!rig || !viewer_.mesh.skinVbo) return;
+  viewer_.anim.rig = rig;
+  viewer_.anim.playing = true;  // (an animated file starts moving)
+  // Seen before (another tab and back): where it was left, paused or not.
+  const auto place = viewer_.animPlaces.find(lower(normalizePath(path)));
+  if (place != viewer_.animPlaces.end()) {
+    viewer_.anim.clip = std::clamp(place->second.clip, 0, static_cast<int>(rig->clips.size()) - 1);
+    viewer_.anim.time =
+        std::clamp(place->second.time, 0.0, static_cast<double>(rig->clips[viewer_.anim.clip].duration));
+    viewer_.anim.playing = place->second.playing;
+  }
+}
+
+namespace {
+// What a mesh takes on the GPU (near enough: the buffers and the pictures).
+size_t gpuMeshBytes(const GpuMesh& m) {
+  size_t edges = 0;
+  for (const RenderMesh::Part& p : m.parts) edges += p.edgeCount + p.uvEdgeCount;
+  size_t b = m.vertexCount * 6 * sizeof(float) + (m.indexCount + edges) * sizeof(uint32_t);
+  if (m.skinVbo) b += m.vertexCount * 4 * (sizeof(uint16_t) + sizeof(float));
+  if (m.uvVbo) b += m.vertexCount * 2 * sizeof(float);
+  b += m.textures.size() * (size_t(16) << 20);  // (a 2K picture with its mipmaps)
+  return b;
+}
+
+// Free video memory in bytes (NVIDIA only; 0: not known).
+size_t freeVideoMemory() {
+  GLint kb = 0;
+  while (glGetError() != GL_NO_ERROR) {
+  }
+  glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &kb);
+  if (glGetError() != GL_NO_ERROR) return 0;
+  return static_cast<size_t>(std::max(kb, 0)) << 10;
+}
+}  // namespace
+
+void App::stashViewerMesh() {
+  if (!viewer_.mesh.valid() || viewer_.meshKey.empty()) {
+    viewer_.mesh.release();
+  } else {
+    for (size_t i = 0; i < meshCache_.size(); ++i) {
+      if (meshCache_[i].key == viewer_.meshKey) {
+        meshCache_[i].mesh.release();
+        meshCache_.erase(meshCache_.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    }
+    CachedMesh c;
+    c.key = viewer_.meshKey;
+    c.size = viewer_.meshSize;
+    c.mtime = viewer_.meshMtime;
+    c.mesh = viewer_.mesh;
+    c.zUp = viewer_.zUp;
+    c.uvLayout = viewer_.uvRequested;
+    c.stats = viewer_.stats;
+    c.rig = viewer_.anim.rig;
+    c.camera = viewer_.camera;
+    c.bytes = gpuMeshBytes(viewer_.mesh);
+    meshCache_.push_back(std::move(c));
+    viewer_.mesh = GpuMesh();  // (the cache has its buffers now)
+  }
+  viewer_.meshKey.clear();
+  trimMeshCache();
+}
+
+bool App::showCachedMesh(const std::string& path) {
+  FileEntry e;
+  if (meshCache_.empty() || !statFile(path, e)) return false;
+  const std::string key = lower(normalizePath(path));
+  for (size_t i = 0; i < meshCache_.size(); ++i) {
+    CachedMesh& c = meshCache_[i];
+    if (c.key != key) continue;
+    // Changed on disk, or the UV window wants the UVs it was read without: read again.
+    if (c.size != e.size || c.mtime != e.mtime || (viewer_.uvOpen && !c.uvLayout)) {
+      c.mesh.release();
+      meshCache_.erase(meshCache_.begin() + static_cast<std::ptrdiff_t>(i));
+      return false;
+    }
+    viewer_.mesh.release();
+    viewer_.mesh = c.mesh;
+    viewer_.meshKey = c.key;
+    viewer_.meshSize = c.size;
+    viewer_.meshMtime = c.mtime;
+    viewer_.uvRequested = c.uvLayout;
+    viewer_.stats = c.stats;
+    viewer_.statsValid = true;
+    viewer_.loading = false;
+    const bool turned = c.zUp;
+    const Camera camera = c.camera;
+    const std::shared_ptr<Rig> rig = c.rig;
+    meshCache_.erase(meshCache_.begin() + static_cast<std::ptrdiff_t>(i));
+    startViewerAnim(rig, path);
+    meshShown(turned);
+    if (turned == viewer_.zUp) viewer_.camera = camera;  // where it was left
+    return true;
+  }
+  return false;
+}
+
+void App::trimMeshCache() {
+  // A few models, so much memory in all; and none kept while the card is
+  // short of memory (the shown model would be drawn from system memory then).
+  constexpr size_t kBudget = size_t(1280) << 20, kKeepFree = size_t(768) << 20;
+  constexpr size_t kMaxModels = 8;
+  size_t total = 0;
+  for (const CachedMesh& c : meshCache_) total += c.bytes;
+  while (!meshCache_.empty()) {
+    const size_t free = freeVideoMemory();
+    if (total <= kBudget && meshCache_.size() <= kMaxModels && (free == 0 || free >= kKeepFree)) break;
+    total -= meshCache_.front().bytes;
+    meshCache_.front().mesh.release();
+    meshCache_.erase(meshCache_.begin());
+  }
+}
+
+void App::meshShown(bool turned) {
+  if (viewer_.zUp != turned) turnMeshUp(viewer_.mesh, viewer_.zUp);
   frameViewer();
   viewer_.floorY = viewer_.mesh.min.y;
   viewer_.gridStep = niceGridStep(std::max(viewer_.mesh.radius(), 1e-4f));
+  // The UV view: the whole square, over the model's first picture.
+  viewer_.uvScale = 0.0f;
+  viewer_.uvPicture = -1;
+  for (size_t i = 0; i < viewer_.mesh.textures.size() && viewer_.mesh.uvVbo; ++i) {
+    if (viewer_.mesh.textures[i]) {
+      viewer_.uvPicture = static_cast<int>(i);
+      break;
+    }
+  }
+}
+
+void App::setUvOpen(bool on) {
+  if (viewer_.uvOpen == on) return;
+  viewer_.uvOpen = on;
+  uiStateDirtyAt_ = ImGui::GetTime();
+  // Shown (or on its way) without its UVs: read again with them.
+  if (on && !viewer_.uvRequested && viewer_.setId == 0 && viewer_.assetId != 0 && !viewer_.path.empty()) {
+    reloadViewer();
+  }
+}
+
+void App::reloadViewer() {
+  viewer_.keepCamera = viewer_.mesh.valid() && !viewer_.meshKey.empty();
+  viewer_.keptCamera = viewer_.camera;
+  viewer_.keptCameraKey = viewer_.meshKey;
+  if (viewer_.assetId > 0) {
+    const int64_t id = viewer_.assetId;
+    viewer_.assetId = 0;  // (else it's taken as already shown)
+    loadViewer(id);
+  } else if (viewer_.assetId == -1) {
+    const std::string path = viewer_.path;
+    openInViewer(path);
+  }
 }
 
 void App::setViewerZUp(bool on) {
   if (viewer_.zUp == on) return;
   viewer_.zUp = on;
   uiStateDirtyAt_ = ImGui::GetTime();
+  // Kept for this model (a set's isn't: its models are the files as they are).
+  if (viewer_.setId == 0 && !viewer_.path.empty()) {
+    const std::string key = lower(normalizePath(viewer_.path));
+    if (on) zUpFiles_.insert(key);
+    else zUpFiles_.erase(key);
+  }
+  // A set in place (one model's parts): every part turns with it, their
+  // thumbnails made again standing so.
+  if (const ModelSet* s = viewer_.setId ? lib_.findSet(viewer_.setId) : nullptr; s && s->inPlace) {
+    for (int64_t id : lib_.setMembers(s->id)) {
+      const Asset* a = lib_.find(id);
+      if (!a) continue;
+      const std::string key = lower(normalizePath(a->path));
+      if (on == (zUpFiles_.count(key) != 0)) continue;
+      if (on) zUpFiles_.insert(key);
+      else zUpFiles_.erase(key);
+      if (!customThumbs_.count(id) && !a->missing) lib_.setAnalysisError(id, "", 0);  // (analyzed again)
+    }
+  }
   if (!viewer_.mesh.valid()) return;
   turnMeshUp(viewer_.mesh, on);
   viewer_.floorY = viewer_.mesh.min.y;
   frameViewer();
+  // Its library thumbnail stands the same way (unless one was set by hand).
+  if (viewer_.setId == 0 && !viewer_.loading) {
+    const Asset* a = viewer_.assetId > 0 ? lib_.find(viewer_.assetId) : lib_.findByPath(viewer_.path);
+    if (a && !a->hidden && !a->needsAnalysis() && a->error.empty() && !customThumbs_.count(a->id)) {
+      std::vector<uint8_t> rgba;
+      if (renderer_.thumbnail(viewer_.mesh, ThumbCache::kSize, rgba, thumbMatcapTexture())) {
+        thumbs_->put(a->id, std::move(rgba), u8(a->path));
+      }
+    }
+  }
 }
 
 void App::frameViewer() {
@@ -862,9 +1366,15 @@ void App::removeFromLibrary(const std::vector<int64_t>& ids) {
   lib_.setHidden(ids, true);
   for (int64_t id : ids) selection_.erase(id);
   if (!isSelected(focused_)) focused_ = selection_.empty() ? 0 : *selection_.begin();
-  toast("Removed " + std::to_string(ids.size()) + (ids.size() == 1 ? " model" : " models") +
-            " from the library (files stay)",
-        ids);
+  toast("Moved " + std::to_string(ids.size()) + (ids.size() == 1 ? " model" : " models") + " to the Trash", ids);
+}
+
+void App::restoreFromTrash(const std::vector<int64_t>& ids) {
+  if (ids.empty()) return;
+  lib_.setHidden(ids, false);
+  for (int64_t id : ids) selection_.erase(id);
+  if (!isSelected(focused_)) focused_ = selection_.empty() ? 0 : *selection_.begin();
+  toast("Restored " + std::to_string(ids.size()) + (ids.size() == 1 ? " model" : " models"));
 }
 
 void App::restoreSet(int64_t setId) {
@@ -898,16 +1408,18 @@ void App::deleteFiles(const std::vector<int64_t>& ids) {
   std::vector<int64_t> found;
   for (int64_t id : ids) {
     if (const Asset* a = lib_.find(id)) {
-      paths.push_back(a->path);
+      // (a file already gone from disk: only its entry goes)
+      std::error_code ec;
+      if (std::filesystem::exists(u8(a->path), ec)) paths.push_back(a->path);
       found.push_back(id);
     }
   }
-  if (!moveToRecycleBin(paths)) {
+  if (!paths.empty() && !moveToRecycleBin(paths)) {
     toast("Couldn't move the files to the Recycle Bin");
     return;
   }
   for (int64_t id : found) {
-    thumbs_->forget(id);
+    forgetThumb(id);
     selection_.erase(id);
     if (viewer_.assetId == id) loadViewer(0);
   }
@@ -924,8 +1436,49 @@ void App::toast(const std::string& text, std::vector<int64_t> undoUnhide) {
 
 // --- what's shown ---
 
+const FormatInfo kFormats[] = {
+    {"fbx", "FBX", ".fbx", "Meshes, skeletons and animation (binary and ASCII)"},
+    {"gltf", "glTF", ".gltf .glb", "Meshes, skins and animation (Draco, embedded or separate files)"},
+    {"obj", "OBJ", ".obj", "Polygons, groups and objects"},
+    {"stl", "STL", ".stl", "Binary and ASCII"},
+    {"step", "STEP", ".step .stp", "CAD solids and assemblies (AP203 / AP214 / AP242)"},
+    {"3mf", "3MF", ".3mf", "3D printing projects (components, several parts)"},
+    {"ply", "PLY", ".ply", "Scans: ASCII and binary, with normals"},
+    {"dae", "COLLADA", ".dae", "Scenes, polygons, skinned meshes at rest"},
+    {"3ds", "3DS", ".3ds", "3D Studio meshes, with their quad edges"},
+    {"amf", "AMF", ".amf", "3D printing, plain or zipped"},
+    {"off", "OFF", ".off", "Object File Format (ASCII)"},
+};
+const int kFormatCount = static_cast<int>(sizeof kFormats / sizeof kFormats[0]);
+
+std::string formatKeyOf(const std::string& ext) {
+  if (ext == "glb") return "gltf";
+  if (ext == "stp") return "step";
+  return ext;
+}
+
+bool App::formatShown(const std::string& ext) const {
+  return hiddenFormats_.empty() || !hiddenFormats_.count(formatKeyOf(ext));
+}
+
+void App::setFormatShown(const std::string& key, bool shown) {
+  if (shown == !hiddenFormats_.count(key)) return;
+  if (shown) hiddenFormats_.erase(key);
+  else hiddenFormats_.insert(key);
+  ++formatsRev_;
+  if (!format_.empty() && hiddenFormats_.count(format_)) format_.clear();  // (the toolbar's filter: off with it)
+  std::string saved;
+  for (int i = 0; i < kFormatCount; ++i) {
+    if (!hiddenFormats_.count(kFormats[i].key)) continue;
+    if (!saved.empty()) saved += ',';
+    saved += kFormats[i].key;
+  }
+  lib_.setSetting("library.hiddenFormats", saved);
+}
+
 bool App::inSource(const Asset& a, const Source& s) const {
-  if (a.hidden) return false;
+  if (s.kind == SourceKind::Trash) return a.hidden && formatShown(a.ext);
+  if (!listed(a)) return false;
   switch (s.kind) {
     case SourceKind::All:
       return true;
@@ -939,6 +1492,8 @@ bool App::inSource(const Asset& a, const Source& s) const {
       return lib_.inCollection(s.id, a.id);
     case SourceKind::Set:
       return lib_.inSet(s.id, a.id);
+    case SourceKind::Trash:
+      break;
   }
   return false;
 }
@@ -954,14 +1509,15 @@ void App::refreshVisible() {
     seenAnalysisAt_ = now;
   }
   // Counts for the sidebar.
-  if (countsRev_ != lib_.revision() || countsAnalysisRev_ != seenAnalysisRev_) {
-    countsRev_ = lib_.revision();
+  if (countsRev_ != lib_.revision() + formatsRev_ || countsAnalysisRev_ != seenAnalysisRev_) {
+    countsRev_ = lib_.revision() + formatsRev_;
     countsAnalysisRev_ = seenAnalysisRev_;
-    countAll_ = countRecent_ = countMissing_ = countPending_ = 0;
+    countAll_ = countRecent_ = countMissing_ = countPending_ = countTrash_ = 0;
     std::map<int64_t, int> perFolder;
     const int64_t recent = nowSeconds() - kRecentSeconds;
     for (const Asset& a : lib_.assets()) {
-      if (a.hidden) continue;
+      if (a.hidden && formatShown(a.ext)) ++countTrash_;
+      if (!listed(a)) continue;
       ++countAll_;
       countRecent_ += a.added >= recent;
       countMissing_ += a.missing;
@@ -977,11 +1533,18 @@ void App::refreshVisible() {
     }
     if (source_.kind == SourceKind::Set && !lib_.findSet(source_.id)) {
       // The set is gone: back to where it was opened from.
-      source_ = setParent_ ? Source{SourceKind::Collection, setParent_, ""} : Source();
+      const auto& cs = lib_.collections();
+      const bool parentThere =
+          std::any_of(cs.begin(), cs.end(), [&](const Collection& c) { return c.id == setParent_; });
+      source_ = setParent_ && parentThere ? Source{SourceKind::Collection, setParent_, ""} : Source();
+      setParent_ = 0;
+    } else if (source_.kind == SourceKind::Set && setParent_ && !lib_.setInCollection(setParent_, source_.id)) {
+      // It left the collection it was opened from (or that was deleted): it
+      // stays open, on its own (no way back to the collection).
       setParent_ = 0;
     }
   }
-  std::string sig = std::to_string(lib_.revision()) + "|" + std::to_string(static_cast<int>(source_.kind)) + "|" +
+  std::string sig = std::to_string(lib_.revision()) + "|" + std::to_string(formatsRev_) + "|" + std::to_string(static_cast<int>(source_.kind)) + "|" +
                     std::to_string(source_.id) + "|" + source_.sub + "|" + search_ + "|" + format_ + "|" +
                     std::to_string(static_cast<int>(sort_)) + (sortDesc_ ? "d" : "a") +
                     // (only this order follows the analysis)
@@ -1037,8 +1600,8 @@ void App::refreshVisible() {
 }
 
 const std::vector<FolderNode>& App::folderTree(int64_t folderId) {
-  if (treesRev_ != lib_.revision()) {
-    treesRev_ = lib_.revision();
+  if (treesRev_ != lib_.revision() + formatsRev_) {
+    treesRev_ = lib_.revision() + formatsRev_;
     folderTrees_.clear();
   }
   for (const auto& [id, tree] : folderTrees_) {
@@ -1071,7 +1634,7 @@ const std::vector<FolderNode>& App::folderTree(int64_t folderId) {
       return node;
     };
     for (const Asset& a : lib_.assets()) {
-      if (a.hidden || a.folderId != folderId) continue;
+      if (!listed(a) || a.folderId != folderId) continue;
       // The directories between the folder and the file.
       descend(a.path.size() > f->path.size() + 1 ? a.path.substr(f->path.size() + 1) : "", true);
     }
@@ -1152,6 +1715,13 @@ std::vector<int64_t> App::selectedIds() const {
 
 // --- the frame ---
 
+bool App::uncappedFrames() const {
+  // (only while the 3D view was on screen last frame, with something in it:
+  // the library alone, or a minimized window, doesn't spin the GPU)
+  return uncappedFps_ && viewer_.mesh.valid() && ImGui::GetCurrentContext() &&
+         ImGui::GetFrameCount() - viewerDrawnFrame_ <= 1;
+}
+
 double App::frameInterval() {
   // The 3D view moving by itself: smooth.
   if (viewer_.turntable || viewer_.camera.animating() || viewerMax_ && viewer_.loading ||
@@ -1169,6 +1739,16 @@ double App::frameInterval() {
 // A selected model; else a set: the card clicked in a collection, or the
 // set being looked into. Nothing loads while no view shows it.
 void App::syncViewerToSelection(bool shown) {
+  // Several parts picked in a set in place (a model broken apart): the view
+  // shows just them, where they are.
+  if (shown && source_.kind == SourceKind::Set && selection_.size() > 1) {
+    if (const ModelSet* s = lib_.findSet(source_.id); s && s->inPlace) {
+      std::vector<int64_t> only(selection_.begin(), selection_.end());
+      std::sort(only.begin(), only.end());
+      loadSetViewer(source_.id, only);
+      return;
+    }
+  }
   const int64_t showAsset = shown && isSelected(focused_) ? focused_ : 0;
   int64_t showSet = 0;
   if (shown && !showAsset && selection_.empty()) {
@@ -1235,7 +1815,7 @@ void App::frame() {
     const int n = lib_.excludeFolder(path);
     if (source_.kind == SourceKind::Folder && !source_.sub.empty() && pathInside(source_.sub, path)) source_.sub.clear();
     toast("Hid " + pathU8(u8(path).filename()) + ": " + std::to_string(n) + (n == 1 ? " model" : " models") +
-          " left the library (Folders \"...\" > Hide & Show Folders brings it back)");
+          " left the library (Settings > Watched Folders brings it back)");
   }
   if (pendingDeleteSet_) {
     const ModelSet* s = lib_.findSet(pendingDeleteSet_);
@@ -1293,7 +1873,7 @@ void App::frame() {
   }
   // The inspector follows the focused asset.
   const Asset* fa = lib_.find(focused_);
-  if (!fa || fa->hidden) focused_ = 0;
+  if (!fa || !listed(*fa)) focused_ = 0;
   syncViewerToSelection((previewDocked_ && inspectorOpen_) || viewerMax_);
 
   const ImGuiIO& io = ImGui::GetIO();
@@ -1416,6 +1996,11 @@ void App::handleShortcuts() {
     if (!files.empty()) importPaths(files);
   }
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_G) && !selection_.empty()) newSetFrom(selectedIds());
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_M) && selection_.size() > 1 &&
+      source_.kind != SourceKind::Trash) {
+    mergeAssets_ = selectedIds();
+    mergeOpen_ = true;
+  }
   if (typing || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)) selectAll();
   if (ImGui::IsKeyPressed(ImGuiKey_F11, false) && (viewerMax_ || viewer_.mesh.valid())) viewerMax_ = !viewerMax_;
@@ -1431,7 +2016,10 @@ void App::handleShortcuts() {
     }
   }
   const std::vector<int64_t> sel = selectedIds();
-  if (ImGui::IsKeyChordPressed(ImGuiKey_Delete) && !sel.empty()) removeFromLibrary(sel);
+  if (ImGui::IsKeyChordPressed(ImGuiKey_Delete) && !sel.empty()) {
+    if (source_.kind == SourceKind::Trash) confirmDelete_ = sel;  // (in the Trash already: the files go)
+    else removeFromLibrary(sel);
+  }
   if (ImGui::IsKeyChordPressed(ImGuiMod_Shift | ImGuiKey_Delete) && !sel.empty()) confirmDelete_ = sel;
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C) && !sel.empty()) {
     std::string text;
@@ -1445,9 +2033,17 @@ void App::handleShortcuts() {
     if (const Asset* a = lib_.find(focused_)) openWithDefaultApp(a->path);
   }
   if (ImGui::IsKeyPressed(ImGuiKey_F, false) && viewer_.mesh.valid()) {
-    frameViewer();
+    if (viewer_.uvOpen && viewer_.setId == 0) viewer_.uvScale = 0.0f;  // (the UVs: the whole square)
+    else frameViewer();
   }
-  if (ImGui::IsKeyPressed(ImGuiKey_G, false)) viewer_.grid = !viewer_.grid, uiStateDirtyAt_ = ImGui::GetTime();
+  // (Ctrl+G makes a set, Ctrl+M merges: not these)
+  if (ImGui::IsKeyPressed(ImGuiKey_G, false) && !ImGui::GetIO().KeyCtrl) {
+    viewer_.grid = !viewer_.grid, uiStateDirtyAt_ = ImGui::GetTime();
+  }
+  if (ImGui::IsKeyPressed(ImGuiKey_M, false) && !ImGui::GetIO().KeyCtrl) {
+    viewer_.materials = !viewer_.materials, uiStateDirtyAt_ = ImGui::GetTime();
+  }
+  if (ImGui::IsKeyPressed(ImGuiKey_U, false) && !ImGui::GetIO().KeyCtrl) setUvOpen(!viewer_.uvOpen);
   const ImGuiKey shadeKeys[3] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3};
   const Shading shadeModes[3] = {Shading::Solid, Shading::SolidWire, Shading::Render};
   for (int i = 0; i < 3; ++i) {

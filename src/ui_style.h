@@ -61,6 +61,9 @@ bool iconButton(const char* id, Icon icon, float size, bool on = false, const ch
                 bool enabled = true);
 // A small toggle with a label, for rows of options ("ALL FBX OBJ").
 bool chip(const char* label, bool on, float height = 0.0f);
+// A checkbox with a label, the chips' size: a switch that's on or off.
+bool checkChip(const char* label, bool on, float height = 0.0f);
+float checkChipWidth(const char* label);
 // A button: `primary` — white with dark text (one per screen: the main action).
 bool button(const char* label, bool primary = false, float width = 0.0f, Icon icon = Icon::Check, bool withIcon = false);
 // Grey capitals over a section; `right` — an icon button at its end (returns
@@ -74,6 +77,13 @@ void textClipped(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, ImU32 col
 // Monospace text in the current window.
 void mono(const char* fmt, ...);
 void tooltip(const char* text);
+
+// A tree row (the sidebar, Settings): icon, label, count on the right
+// (-1: none); `chevron` 0 none, 1 closed, 2 open (a click on it toggles);
+// `eye` 0 none, 1 shown, 2 hidden (a click on it gives RowState::Eye).
+enum class RowState { None, Clicked, Toggled, Eye };
+RowState sideRow(const char* id, Icon icon, const char* label, int count, bool selected, float indent, int chevron,
+                 bool dim = false, int eye = 0);
 
 // A fixed area of the window (no title, not movable), filled with `bg`.
 void beginPanel(const char* id, ImVec2 pos, ImVec2 size, ImU32 bg, ImVec2 padding = ImVec2(0, 0),

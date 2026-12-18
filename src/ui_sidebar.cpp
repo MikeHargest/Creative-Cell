@@ -11,14 +11,9 @@
 
 using namespace ui;
 
-namespace {
-enum class RowState { None, Clicked, Toggled, Eye };
-
-// A sidebar row: icon, label, count on the right; `chevron` 0 none, 1
-// closed, 2 open (a click on it toggles); `eye` 0 none, 1 shown, 2 hidden
-// (an eye at the right end; a click on it gives RowState::Eye).
-RowState sideRow(const char* id, Icon icon, const char* label, int count, bool selected, float indent, int chevron,
-                 bool dim = false, int eye = 0) {
+// A tree row (declared in ui_style.h: Settings draws the folders with it too).
+RowState ui::sideRow(const char* id, Icon icon, const char* label, int count, bool selected, float indent, int chevron,
+                     bool dim, int eye) {
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float w = ImGui::GetContentRegionAvail().x, h = px(30);
@@ -69,6 +64,8 @@ RowState sideRow(const char* id, Icon icon, const char* label, int count, bool s
   return clicked ? RowState::Clicked : RowState::None;
 }
 
+namespace {
+
 // A section's header: a chevron and its name in bold; a click on it folds
 // or unfolds the section (`folded`, its `bit`). `reserve`: room at the right
 // for the section's buttons, which go at `right` (their row's right end), at `top`.
@@ -118,7 +115,7 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
   // The marketplace keeps its place for later: bottom left, under the lists.
   // (The library is the first tab in the strip above.)
   const float wsW = ImGui::GetContentRegionAvail().x, wsH = px(34);
-  const float wsBlockH = wsH + px(10);
+  const float wsBlockH = wsH * 2 + px(2) + px(10);  // (the Trash, then the marketplace)
   const float w = wsW, h = wsH;
   auto workspace = [&](const char* id, Icon icon, const char* label, bool active, bool enabled, const char* badge) {
       const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -193,39 +190,16 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     }
   }
   if (!lib_.folders().empty()) {
-    // "...", next to the "+": rescanning, and the mode that hides and shows
-    // subfolders. Lit while that mode is on or a scan runs.
-    if (headerButton("##foldersMore", Icon::Dots, hRight, hTop, 1, editFolderVisibility_ || scansInFlight_ > 0,
-                     "Folder options")) {
+    // "...", next to the "+": rescanning (lit while a scan runs). Hiding
+    // and showing subfolders is in Settings > Watched Folders.
+    if (headerButton("##foldersMore", Icon::Dots, hRight, hTop, 1, scansInFlight_ > 0, "Folder options")) {
       ImGui::OpenPopup("##foldersMenu");
     }
     if (ImGui::BeginPopup("##foldersMenu")) {
       if (menuItem("Rescan Folders", Icon::Refresh, scansInFlight_ > 0 ? "scanning..." : nullptr)) scanAll();
       if (ImGui::IsItemHovered()) tooltip("Every watched folder: new, changed and missing files");
-      ImGui::Separator();
-      if (menuItem("Hide & Show Folders", Icon::Eye, nullptr, editFolderVisibility_)) {
-        editFolderVisibility_ = !editFolderVisibility_;
-        if (editFolderVisibility_) {
-          for (const WatchedFolder& f : lib_.folders()) expanded_.insert(f.path);  // (the subfolders in sight)
-        }
-      }
-      if (ImGui::IsItemHovered()) {
-        tooltip("Shows the hidden subfolders too, with an eye on each to hide or show it.\n"
-                "Turn it off and the hidden ones are out of sight; the files stay on disk.");
-      }
       ImGui::EndPopup();
     }
-  }
-  if (foldersOpen && editFolderVisibility_ && !lib_.folders().empty()) {
-    // What the mode is, and the way out of it.
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(6));
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Click an eye to hide or show");
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(6));
-    if (chip("Done", false)) editFolderVisibility_ = false;
   }
   if (foldersOpen && lib_.folders().empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::text3));
@@ -236,7 +210,6 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     ImGui::PopStyleColor();
   }
   int64_t removeFolder = 0;
-  std::string includeAgain;  // an excluded subfolder whose eye was clicked (done after the rows)
   const std::vector<WatchedFolder> noFolders;  // (the section folded: no rows)
   for (const WatchedFolder& f : foldersOpen ? lib_.folders() : noFolders) {
     int count = 0;
@@ -245,10 +218,9 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     }
     ImGui::PushID(static_cast<int>(f.id));
     const std::vector<FolderNode>& tree = folderTree(f.id);
-    // Out of the hide & show mode, the hidden subfolders aren't drawn.
+    // The hidden subfolders aren't drawn (Settings shows and hides them).
     auto anyShown = [&](const std::vector<FolderNode>& nodes) {
-      return !nodes.empty() && (editFolderVisibility_ || std::any_of(nodes.begin(), nodes.end(),
-                                                                      [](const FolderNode& n) { return !n.excluded; }));
+      return std::any_of(nodes.begin(), nodes.end(), [](const FolderNode& n) { return !n.excluded; });
     };
     const std::string key = f.path;
     const bool open = expanded_.count(key) != 0;
@@ -274,35 +246,20 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     std::function<void(const std::vector<FolderNode>&, float)> drawNodes = [&](const std::vector<FolderNode>& nodes,
                                                                                  float indent) {
       for (const FolderNode& n : nodes) {
-        if (n.excluded && !editFolderVisibility_) continue;
+        if (n.excluded) continue;
         ImGui::PushID(n.path.c_str());
         const bool nOpen = expanded_.count(n.path) != 0;
         const bool nSel = source_.kind == SourceKind::Folder && source_.id == f.id && source_.sub == n.path;
-        const RowState nr = sideRow("##sub", Icon::Folder, n.name.c_str(), n.excluded ? -1 : n.count, nSel, indent,
-                                    !anyShown(n.children) ? 0 : nOpen ? 2 : 1, n.excluded,
-                                    editFolderVisibility_ ? (n.excluded ? 2 : 1) : 0);
+        const RowState nr = sideRow("##sub", Icon::Folder, n.name.c_str(), n.count, nSel, indent,
+                                    !anyShown(n.children) ? 0 : nOpen ? 2 : 1);
         if (nr == RowState::Toggled) {
           if (nOpen) expanded_.erase(n.path);
           else expanded_.insert(n.path);
-        } else if (nr == RowState::Eye) {
-          if (n.excluded) includeAgain = n.path;
-          else pendingExclude_ = n.path;
-        } else if (nr == RowState::Clicked && !n.excluded) {
+        } else if (nr == RowState::Clicked) {
           pick(Source{SourceKind::Folder, f.id, n.path});
         }
         if (ImGui::BeginPopupContextItem("##subMenu")) {
           if (menuItem("Show in Explorer", Icon::Reveal)) revealInExplorer(n.path);
-          ImGui::Separator();
-          if (n.excluded) {
-            if (menuItem("Show in Library", Icon::Eye)) includeAgain = n.path;
-            if (ImGui::IsItemHovered()) tooltip("Its models come back with a rescan");
-          } else {
-            if (menuItem("Hide from Library", Icon::EyeOff)) pendingExclude_ = n.path;
-            if (ImGui::IsItemHovered()) {
-              tooltip("Its models (and its subfolders') leave the library and scans skip it;\n"
-                      "the files stay on disk. The eye next to it brings it back.");
-            }
-          }
           ImGui::EndPopup();
         }
         if (nOpen) drawNodes(n.children, indent + px(14));
@@ -313,13 +270,6 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     ImGui::PopID();
   }
   if (removeFolder) lib_.removeFolder(removeFolder);
-  if (!includeAgain.empty()) {
-    lib_.includeFolder(includeAgain);
-    for (const WatchedFolder& f : lib_.folders()) {
-      if (pathInside(includeAgain, f.path)) scanFolder(f.id);  // (its models come back)
-    }
-    toast("Shown again: " + lastPart(includeAgain));
-  }
 
   // --- collections ---
   ImGui::Dummy(ImVec2(0, px(10)));
@@ -337,7 +287,7 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(6));
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted("Group models across folders: make a collection, then drag models onto it. "
-                           "Sets go in collections too");
+                           "Sets stand on their own, or go in collections too");
     ImGui::PopTextWrapPos();
     ImGui::PopStyleColor();
   }
@@ -423,9 +373,8 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
       ImGui::Separator();
       if (menuItem("Delete Collection", Icon::Trash)) deleteCollection = c.id;
       if (ImGui::IsItemHovered()) {
-        const size_t n = lib_.setsOnlyIn(c.id).size();
-        tooltip(n ? "The collection and its sets that aren't in another collection; the models stay in the library"
-                  : "Only the collection; its models stay in the library");
+        tooltip(colSets.empty() ? "Only the collection; its models stay in the library"
+                                : "Only the collection; its models stay in the library, its sets stay as sets");
       }
       ImGui::EndPopup();
     }
@@ -439,11 +388,7 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
     }
     ImGui::PopID();
   }
-  if (deleteCollection) {
-    const size_t n = lib_.setsOnlyIn(deleteCollection).size();
-    lib_.deleteCollection(deleteCollection);
-    if (n) toast("Collection deleted with " + std::to_string(n) + (n == 1 ? " set" : " sets") + " (the models stay)");
-  }
+  if (deleteCollection) lib_.deleteCollection(deleteCollection);
   if (moveId) lib_.moveCollection(moveId, moveTo);
 
   // Sets in no collection: in this section too, after the collections.
@@ -461,11 +406,35 @@ void App::drawSidebar(ImVec2 pos, ImVec2 size) {
   ImGui::PopStyleVar();
   ImGui::EndChild();
 
-  // Marketplace, bottom left, under a separator.
+  // The Trash and the marketplace, bottom left, under a separator.
   {
-    const float rowY = pos.y + size.y - px(8) - wsH;
-    panelDl->AddLine(ImVec2(pos.x, rowY - px(5)), ImVec2(pos.x + size.x - 1, rowY - px(5)), col::line);
-    ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), rowY));
+    const float marketY = pos.y + size.y - px(8) - wsH;
+    const float trashY = marketY - px(2) - wsH;
+    panelDl->AddLine(ImVec2(pos.x, trashY - px(5)), ImVec2(pos.x + size.x - 1, trashY - px(5)), col::line);
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), trashY));
+    const std::string trashCount = countTrash_ > 0 ? formatCount(countTrash_) : std::string();
+    const bool inTrash = source_.kind == SourceKind::Trash;
+    const ImVec2 tp = ImGui::GetCursorScreenPos();
+    workspace("##wsTrash", Icon::Trash, "Trash", inTrash, true, nullptr);
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !inTrash) {
+      source_ = Source{SourceKind::Trash};
+      scrollToFocus_ = false;
+    }
+    if (ImGui::IsItemHovered()) tooltip("Models taken out of the library: restore them, or empty it");
+    // Models dropped on it go in.
+    if (ImGui::BeginDragDropTarget()) {
+      if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("CC_ASSETS")) {
+        const int64_t* ids = static_cast<const int64_t*>(pl->Data);
+        removeFromLibrary(std::vector<int64_t>(ids, ids + pl->DataSize / sizeof(int64_t)));
+      }
+      ImGui::EndDragDropTarget();
+    }
+    if (!trashCount.empty()) {
+      const float cw = fonts.mono->CalcTextSizeA(px(12), FLT_MAX, 0, trashCount.c_str()).x;
+      panelDl->AddText(fonts.mono, px(12), ImVec2(tp.x + w - cw - px(12), tp.y + (h - px(12)) * 0.5f), col::text3,
+                       trashCount.c_str());
+    }
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), marketY));
     workspace("##wsMarket", Icon::Store, "Marketplace", false, false, "SOON");
   }
 

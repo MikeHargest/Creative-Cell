@@ -101,16 +101,50 @@ void App::drawInfo(ImVec2 pos, ImVec2 size) {
   ImGui::EndChild();
 }
 
+ViewParams App::viewerParams(float aspect, float fovY) const {
+  const Viewer& v = viewer_;
+  const glm::vec3 eye = v.camera.position();
+  const float dist = glm::length(eye - v.camera.target());
+  const float r = v.mesh.valid() ? std::max(v.mesh.radius(), 1e-4f) : 1.0f;
+  ViewParams p;
+  p.view = v.camera.viewMatrix();
+  const float nearZ = std::max(dist * 0.002f, r * 0.0005f);
+  const float farZ = dist + r * 40.0f + v.gridStep * 400.0f;
+  p.proj = glm::perspective(glm::radians(fovY), aspect, nearZ, farZ);
+  p.shading = v.shading;
+  p.ao = v.ao;
+  // The solid views' matcap (0: Clay, or the picked one can't be read).
+  const bool solidView = v.shading == Shading::Solid || v.shading == Shading::SolidWire;
+  p.matcap = solidView && matcaps_ ? matcaps_->texture(v.matcap) : 0;
+  p.materials = v.materials && v.mesh.hasMaterials();
+  p.grid = v.grid && v.mesh.valid();
+  p.floorY = v.floorY;
+  p.gridStep = v.gridStep;
+  p.soloPart = v.soloPart;
+  if (viewerAnimated() && !v.anim.palette.empty()) {
+    p.palette = v.anim.palette.data();
+    p.paletteSize = static_cast<int>(v.anim.palette.size());
+    p.poseSerial = v.anim.poseSerial;
+  }
+  // Render: a lighter floor, so the shadow on it reads.
+  p.background = glm::vec3(v.shading == Shading::Render ? 0.15f : 0.043f);
+  return p;
+}
+
 void App::drawViewer(ImVec2 pos, ImVec2 size) {
   const ImGuiIO& io = ImGui::GetIO();
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 end(pos.x + size.x, pos.y + size.y);
   Viewer& v = viewer_;
+  v.camera.setFreeOrbit(v.freeOrbit);  // (a no-op unless it changed; a kept camera follows too)
   v.camera.update(io.DeltaTime);
   if (v.turntable && v.mesh.valid()) v.camera.orbit(-io.DeltaTime * 60.0f, 0.0f);
   updateViewerAnim(io.DeltaTime);
+  // The preview shows the model, or its UV layout (a set: always the model).
+  const bool uvMode = v.uvOpen && v.setId == 0;
   // An animated model: the timeline along the bottom; the overlays keep above it.
-  const float timelineH = viewerAnimated() ? px(64) : 0.0f;
+  // The timeline belongs to the 3D view: the UV layout has none.
+  const float timelineH = (viewerAnimated() && !uvMode) ? px(64) : 0.0f;
   const float bottom = end.y - timelineH;
 
   // Input over the whole view (the overlays are drawn later and win).
@@ -121,7 +155,7 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
                              ImGuiButtonFlags_MouseButtonMiddle);
   const bool hovered = ImGui::IsItemHovered();
   const bool active = ImGui::IsItemActive();
-  if (active) {
+  if (active && !uvMode) {
     const ImVec2 d = io.MouseDelta;
     if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && !io.KeyShift) {
       v.camera.orbit(d.x, d.y);
@@ -131,18 +165,67 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
       v.camera.pan(d.x, d.y);
     }
   }
-  if (hovered && io.MouseWheel != 0.0f) v.camera.dolly(-io.MouseWheel * 0.15f);
-  if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && v.mesh.valid()) {
+  if (!uvMode && hovered && io.MouseWheel != 0.0f) v.camera.dolly(-io.MouseWheel * 0.15f);
+  if (!uvMode && hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && v.mesh.valid()) {
     frameViewer();
   }
 
   // The picture.
   const float fbScale = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
   const int w = std::max(1, static_cast<int>(size.x * fbScale)), h = std::max(1, static_cast<int>(size.y * fbScale));
+  if (!uvMode) v.viewW = w, v.viewH = h;
   v.aspect = static_cast<float>(w) / h;
   if (v.reframe && v.mesh.valid()) {
     v.reframe = false;
     frameViewer();
+  }
+  if (uvMode) {
+    // The UV layout: a drag pans (any button), the wheel zooms about the
+    // cursor, a double-click shows the whole square.
+    if (v.uvScale <= 0.0f) {
+      v.uvScale = std::min(w, h) * 0.86f;
+      v.uvCenter = glm::vec2(0.5f);
+    }
+    if (active) {
+      v.uvCenter.x -= io.MouseDelta.x * fbScale / v.uvScale;
+      v.uvCenter.y += io.MouseDelta.y * fbScale / v.uvScale;
+    }
+    if (hovered && io.MouseWheel != 0.0f) {
+      const glm::vec2 m((io.MousePos.x - (pos.x + size.x * 0.5f)) * fbScale,
+                        -(io.MousePos.y - (pos.y + size.y * 0.5f)) * fbScale);
+      const glm::vec2 under = v.uvCenter + m / v.uvScale;
+      v.uvScale = std::clamp(v.uvScale * std::pow(1.2f, io.MouseWheel), 8.0f, 1.0e7f);
+      v.uvCenter = under - m / v.uvScale;
+    }
+    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) v.uvScale = 0.0f;
+    const GLuint picture = v.uvPicture >= 0 && v.uvPicture < static_cast<int>(v.mesh.textures.size())
+                               ? v.mesh.textures[v.uvPicture]
+                               : 0;
+    std::vector<float> uvSig = {static_cast<float>(w), static_cast<float>(h), v.uvCenter.x, v.uvCenter.y, v.uvScale,
+                                static_cast<float>(v.hoverPart), static_cast<float>(v.soloPart),
+                                static_cast<float>(picture), static_cast<float>(v.mesh.serial % 1000000),
+                                v.mesh.valid() ? 1.0f : 0.0f};
+    if (uvSig != v.uvSig || v.uvTarget.width() != w || v.uvTarget.height() != h || !v.uvTarget.texture()) {
+      if (v.uvTarget.resize(w, h, 4)) {
+        v.uvSig = std::move(uvSig);
+        UvViewParams p;
+        p.center = v.uvCenter;
+        p.scale = v.uvScale;
+        p.width = w;
+        p.height = h;
+        p.highlightPart = v.hoverPart;
+        p.soloPart = v.soloPart;
+        p.texture = picture;
+        v.uvTarget.bind();
+        renderer_.drawUv(v.mesh, p);
+        v.uvTarget.resolve();
+        v.drawnAt.push_back(ImGui::GetTime());
+        glViewport(0, 0, static_cast<int>(io.DisplaySize.x * fbScale), static_cast<int>(io.DisplaySize.y * fbScale));
+      }
+    }
+    if (v.uvTarget.texture()) {
+      dl->AddImage(static_cast<ImTextureID>(v.uvTarget.texture()), pos, end, ImVec2(0, 1), ImVec2(1, 0));
+    }
   }
   // Drawn again only when something it shows changed: a still view of a
   // heavy model costs nothing.
@@ -152,46 +235,68 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
   const bool solidView = v.shading == Shading::Solid || v.shading == Shading::SolidWire;
   const GLuint matcapTex = solidView && matcaps_ ? matcaps_->texture(v.matcap) : 0;
   sig.push_back(matcapTex ? static_cast<float>(matcaps_->textureSerial(v.matcap) % 1000000) : -1.0f);
+  const bool materials = v.materials && v.mesh.hasMaterials();
   for (float f : {static_cast<float>(w), static_cast<float>(h), static_cast<float>(v.shading), v.grid ? 1.0f : 0.0f,
-                  v.ao ? 1.0f : 0.0f, static_cast<float>(v.hoverPart), static_cast<float>(v.soloPart), v.floorY,
+                  v.ao ? 1.0f : 0.0f, materials ? 1.0f : 0.0f, static_cast<float>(v.hoverPart),
+                  static_cast<float>(v.soloPart), v.floorY,
                   v.gridStep, static_cast<float>(v.mesh.serial), static_cast<float>(v.anim.poseSerial % 1000000)}) {
     sig.push_back(f);
   }
-  const bool fresh = sig == v.drawnSig && v.target.texture() && v.target.width() == w && v.target.height() == h;
-  if (fresh) {
+  // Uncapped (Settings > Viewer): drawn every frame, to see how fast it can go.
+  if (!uvMode) viewerDrawnFrame_ = ImGui::GetFrameCount();
+  const bool fresh = !uncappedFps_ && sig == v.drawnSig && v.target.texture() && v.target.width() == w &&
+                     v.target.height() == h;
+  if (uvMode) {
+    // (the model's picture waits: drawn again on the way back)
+  } else if (fresh) {
     dl->AddImage(static_cast<ImTextureID>(v.target.texture()), pos, end, ImVec2(0, 1), ImVec2(1, 0));
   } else if (v.target.resize(w, h, 8)) {
     v.drawnSig = std::move(sig);
-    const glm::vec3 eye = v.camera.position();
-    const float dist = glm::length(eye - v.camera.target());
-    const float r = v.mesh.valid() ? std::max(v.mesh.radius(), 1e-4f) : 1.0f;
-    ViewParams p;
-    p.view = v.camera.viewMatrix();
-    const float nearZ = std::max(dist * 0.002f, r * 0.0005f);
-    const float farZ = dist + r * 40.0f + v.gridStep * 400.0f;
-    p.proj = glm::perspective(glm::radians(35.0f), static_cast<float>(w) / h, nearZ, farZ);
-    p.shading = v.shading;
-    p.ao = v.ao;
-    p.matcap = matcapTex;
-    p.grid = v.grid && v.mesh.valid();
-    p.floorY = v.floorY;
-    p.gridStep = v.gridStep;
+    ViewParams p = viewerParams(static_cast<float>(w) / h);
     p.highlightPart = v.hoverPart;
-    p.soloPart = v.soloPart;
-    if (viewerAnimated() && !v.anim.palette.empty()) {
-      p.palette = v.anim.palette.data();
-      p.paletteSize = static_cast<int>(v.anim.palette.size());
-      p.poseSerial = v.anim.poseSerial;
-    }
-    // Render: a lighter floor, so the shadow on it reads.
-    p.background = glm::vec3(v.shading == Shading::Render ? 0.15f : 0.043f);
+    // The GPU's time for the draw: time stamps around it (the last one's
+    // still unread: this draw isn't measured).
+    const bool timed = glx::GenQueries && glx::QueryCounter && glx::GetQueryObjectui64v && !v.gpuPending;
+    if (timed && !v.gpuQueries[0]) glx::GenQueries(2, v.gpuQueries);
+    if (timed) glx::QueryCounter(v.gpuQueries[0], GL_TIMESTAMP);
     v.target.bind();
     renderer_.draw(v.mesh, p);
     v.target.resolve();
+    if (timed) {
+      glx::QueryCounter(v.gpuQueries[1], GL_TIMESTAMP);
+      v.gpuPending = true;
+    }
+    v.drawnAt.push_back(ImGui::GetTime());
     glViewport(0, 0, static_cast<int>(io.DisplaySize.x * fbScale), static_cast<int>(io.DisplaySize.y * fbScale));
     dl->AddImage(static_cast<ImTextureID>(v.target.texture()), pos, end, ImVec2(0, 1), ImVec2(1, 0));
   }
   dl->AddLine(ImVec2(pos.x, end.y - 1), ImVec2(end.x, end.y - 1), col::line);
+  // The thumbnail button hovered: the square it takes (the middle of the
+  // picture), the rest dimmed.
+  if (thumbFrameHint_ && !uvMode && v.mesh.valid()) {
+    const float s = std::min(size.x, size.y);
+    const ImVec2 q0(pos.x + (size.x - s) * 0.5f, pos.y + (size.y - s) * 0.5f), q1(q0.x + s, q0.y + s);
+    const ImU32 dim = IM_COL32(0, 0, 0, 140);
+    dl->AddRectFilled(pos, ImVec2(end.x, q0.y), dim);
+    dl->AddRectFilled(ImVec2(pos.x, q1.y), end, dim);
+    dl->AddRectFilled(ImVec2(pos.x, q0.y), ImVec2(q0.x, q1.y), dim);
+    dl->AddRectFilled(ImVec2(q1.x, q0.y), ImVec2(end.x, q1.y), dim);
+    dl->AddRect(q0, q1, IM_COL32(255, 255, 255, 160), 0.0f, px(1.0f));
+  }
+  thumbFrameHint_ = false;
+  // The measured draw, once the GPU has done it (never waited for).
+  if (v.gpuPending) {
+    unsigned long long ready = 0;
+    glx::GetQueryObjectui64v(v.gpuQueries[1], GL_QUERY_RESULT_AVAILABLE, &ready);
+    if (ready) {
+      unsigned long long t0 = 0, t1 = 0;
+      glx::GetQueryObjectui64v(v.gpuQueries[0], GL_QUERY_RESULT, &t0);
+      glx::GetQueryObjectui64v(v.gpuQueries[1], GL_QUERY_RESULT, &t1);
+      v.gpuMs = t1 > t0 ? static_cast<float>((t1 - t0) / 1.0e6) : 0.0f;
+      v.gpuPending = false;
+    }
+  }
+  while (!v.drawnAt.empty() && ImGui::GetTime() - v.drawnAt.front() > 1.0) v.drawnAt.pop_front();
 
   // Center: loading / error / nothing.
   const ImVec2 c((pos.x + end.x) * 0.5f, (pos.y + end.y) * 0.5f);
@@ -205,29 +310,89 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
       const int alpha = 80 + static_cast<int>(150 * std::max(0.0f, std::sin(t * 5.0f - i * 0.8f)));
       dl->AddCircleFilled(ImVec2(c.x + (i - 1) * px(12), c.y - px(6)), px(3), IM_COL32(230, 230, 230, alpha));
     }
-    centerText("Loading", px(8), col::text3);
+    // A set: how many of its models are read.
+    std::string label = "Loading";
+    if (v.setId && v.setLoadTotal > 1 && v.setLoadDone) {
+      label += "  " + formatCount(v.setLoadDone->load()) + " / " + formatCount(v.setLoadTotal);
+    }
+    centerText(label.c_str(), px(8), col::text3);
   } else if (!v.error.empty()) {
     drawIcon(dl, Icon::Warning, ImVec2(c.x, c.y - px(16)), px(22), col::text3);
     centerText(v.error.c_str(), px(4), col::text2);
   } else if (!v.mesh.valid() && v.assetId == 0 && v.setId == 0) {
     drawIcon(dl, Icon::Box, ImVec2(c.x, c.y - px(14)), px(30), IM_COL32(60, 60, 60, 255));
     centerText("No model selected", px(14), col::text3);
+  } else if (uvMode && v.mesh.valid() && !v.mesh.hasUvLayout()) {
+    centerText(v.uvRequested ? "This model has no UVs" : "Loading the UVs", px(-8), col::text3);
   }
 
   if (!v.mesh.valid()) return;
 
-  // Overlays: shading and the outliner (top left), the cube with the view tools
-  // under it (top right).
+  // Overlays: what the preview shows (the model or its UVs), under it the
+  // shading (or the UVs' texture), then the outliner (top left); the cube
+  // with the view tools under it (top right).
   const float chipH = px(24);
-  ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), pos.y + px(10)));
-  {
+  float rowY = pos.y + px(10);
+  // (the bar's dark back, behind chips laid out from `b0`, `width` wide)
+  auto barBack = [&](ImVec2 b0, float width) {
+    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + width + px(3), b0.y + chipH + px(3)),
+                      IM_COL32(16, 16, 16, 220), px(7));
+  };
+  auto chipW = [&](const char* label) { return fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, label).x + px(16); };
+  if (v.setId == 0) {
+    const ImVec2 b0(pos.x + px(10), rowY);
+    barBack(b0, chipW("MODEL") + chipW("UV"));
+    ImGui::SetCursorScreenPos(b0);
+    if (chip("MODEL", !uvMode, chipH)) setUvOpen(false);
+    if (ImGui::IsItemHovered()) tooltip("The model in 3D  (U: the model / its UVs)");
+    ImGui::SameLine(0, 0);
+    if (chip("UV", uvMode, chipH)) setUvOpen(true);
+    if (ImGui::IsItemHovered()) tooltip("The UV layout: drag to move, wheel to zoom, double-click: the whole square  (U)");
+    rowY += chipH + px(10);
+  }
+  // The UVs: which of the model's textures is under them (a click on the lit one: none).
+  if (uvMode) {
+    std::vector<int> pics;
+    for (size_t i = 0; i < v.mesh.textures.size() && v.mesh.uvVbo; ++i) {
+      if (v.mesh.textures[i]) pics.push_back(static_cast<int>(i));
+    }
+    if (!pics.empty()) {
+      std::vector<std::string> labels;
+      float total = 0.0f;
+      for (size_t k = 0; k < pics.size(); ++k) {
+        labels.push_back(pics.size() == 1 ? std::string("TEXTURE") : "TEXTURE " + std::to_string(k + 1));
+        total += chipW(labels.back().c_str());
+      }
+      const ImVec2 b0(pos.x + px(10), rowY);
+      barBack(b0, total);
+      ImGui::SetCursorScreenPos(b0);
+      for (size_t k = 0; k < pics.size(); ++k) {
+        if (k) ImGui::SameLine(0, 0);
+        ImGui::PushID(static_cast<int>(k));
+        const bool on = v.uvPicture == pics[k];
+        if (chip(labels[k].c_str(), on, chipH)) v.uvPicture = on ? -1 : pics[k];
+        if (ImGui::IsItemHovered()) tooltip(on ? "The texture under the UVs (click: none)" : "This texture under the UVs");
+        ImGui::PopID();
+      }
+      rowY += chipH + px(10);
+    }
+  }
+  ImGui::SetCursorScreenPos(ImVec2(pos.x + px(10), rowY));
+  if (!uvMode) {
     const ImVec2 b0 = ImGui::GetCursorScreenPos();
     // (Wire and Points are gone from the bar: the renderer still has them.)
     const char* names[] = {"SOLID", "EDGES", "RENDER"};
     const Shading modes[] = {Shading::Solid, Shading::SolidWire, Shading::Render};
-    // AO: a switch for the solid views (Render always has it).
+    // AO: a switch for the solid views (Render always has it). Materials:
+    // one for every view, when the model has any.
     const bool aoChip = v.shading == Shading::Solid || v.shading == Shading::SolidWire;
-    float total = aoChip ? fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, "AO").x + px(16) + px(9) : 0.0f;
+    const bool matChip = v.mesh.hasMaterials();
+    const bool zChip = v.setId == 0;  // (a set: its models as their files are)
+    const float sep = px(9);  // a divider before the switches
+    float total = aoChip || matChip || zChip ? sep : 0.0f;
+    if (zChip) total += checkChipWidth("Z UP");
+    if (aoChip) total += checkChipWidth("AO");
+    if (matChip) total += checkChipWidth("MATERIALS");
     for (const char* n : names) total += fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0, n).x + px(16);
     dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + total + px(3), b0.y + chipH + px(3)),
                       IM_COL32(16, 16, 16, 220), px(7));
@@ -242,22 +407,62 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
         tooltip(tips[i]);
       }
     }
-    if (aoChip) {
+    if (aoChip || matChip || zChip) {
       ImGui::SameLine(0, 0);
       const ImVec2 sp = ImGui::GetCursorScreenPos();
       dl->AddLine(ImVec2(sp.x + px(4), sp.y + px(6)), ImVec2(sp.x + px(4), sp.y + chipH - px(6)), col::line);
-      ImGui::SetCursorScreenPos(ImVec2(sp.x + px(9), sp.y));
-      if (chip("AO", v.ao, chipH)) {
+      ImGui::SetCursorScreenPos(ImVec2(sp.x + sep, sp.y));
+    }
+    if (matChip) {
+      if (checkChip("MATERIALS", v.materials, chipH)) {
+        v.materials = !v.materials;
+        uiStateDirtyAt_ = ImGui::GetTime();
+      }
+      if (ImGui::IsItemHovered()) {
+        char tip[96];
+        std::snprintf(tip, sizeof tip, "The model's materials: colors and textures (%zu)  (M)", v.mesh.materials.size());
+        tooltip(tip);
+      }
+      if (aoChip) ImGui::SameLine(0, 0);
+    }
+    if (aoChip) {
+      if (checkChip("AO", v.ao, chipH)) {
         v.ao = !v.ao;
         uiStateDirtyAt_ = ImGui::GetTime();
       }
       if (ImGui::IsItemHovered()) tooltip("Ambient occlusion: creases and contacts darker");
     }
+    if (zChip) {
+      if (aoChip || matChip) ImGui::SameLine(0, 0);
+      if (checkChip("Z UP", v.zUp, chipH)) setViewerZUp(!v.zUp);
+      if (ImGui::IsItemHovered()) tooltip("Z up (CAD, most STL): the model turned to stand. Kept for this model");
+    }
+    // The FPS counter, right of the bar: the picture's redraws in the past
+    // second ("—": a still picture, nothing drawn) and the GPU's time for one.
+    // (Settings > Viewer turns it off.)
+    if (showFps_) {
+      char fps[64];
+      const int n = static_cast<int>(v.drawnAt.size());
+      int len = n > 0 ? std::snprintf(fps, sizeof fps, "%d FPS", n) : std::snprintf(fps, sizeof fps, "\xE2\x80\x94 FPS");
+      if (v.gpuMs >= 0.0f) std::snprintf(fps + len, sizeof fps - len, "   %.1f ms GPU", v.gpuMs);
+      const float fs = px(13);
+      const ImVec2 tp(b0.x + total + px(14), b0.y + (chipH - fs) * 0.5f);
+      dl->AddText(fonts.mono, fs, tp, col::text3, fps);
+      const ImVec2 ts = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, fps);
+      if (ImGui::IsMouseHoveringRect(tp, ImVec2(tp.x + ts.x, tp.y + ts.y))) {
+        tooltip(uncappedFps_
+                    ? "Redraws of the view in the past second, uncapped (Settings > Viewer), and the GPU's time for one"
+                    : "Redraws of the view in the past second (\xE2\x80\x94 when the picture is still: the app draws "
+                      "only when something changes), and the GPU's time for the last one.\nSettings > Viewer: "
+                      "uncapped, or off");
+      }
+    }
+    rowY += chipH + px(10);
   }
   // Outliner: the model's meshes, under the shading; hover lights one up, a
   // click shows only it.
   v.hoverPart = -1;
-  const float outlinerTop = pos.y + px(10) + chipH + px(10);
+  const float outlinerTop = rowY;
   const float outlinerBottom = bottom - px(12);
   if (v.mesh.parts.size() > 1 && outlinerBottom - outlinerTop > px(40)) {
     const float headH = px(28), rowH = px(24);
@@ -312,7 +517,15 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor();
   }
-  {
+  if (uvMode) {
+    // The UVs: one tool, top right (no cube: the view is flat).
+    const float b = px(28);
+    const ImVec2 b0(end.x - px(8) - px(84) * 0.5f - b * 0.5f, pos.y + px(10));
+    dl->AddRectFilled(ImVec2(b0.x - px(3), b0.y - px(3)), ImVec2(b0.x + b + px(3), b0.y + b + px(3)),
+                      IM_COL32(16, 16, 16, 220), px(7));
+    ImGui::SetCursorScreenPos(b0);
+    if (iconButton("##uvFit", Icon::Frame, b, false, "The whole square  (F, double-click)")) v.uvScale = 0.0f;
+  } else {
     // A column centred under the cube.
     const float b = px(28);
     const ImVec2 b0(end.x - px(8) - px(84) * 0.5f - b * 0.5f, pos.y + px(8) + px(84) + px(6));
@@ -334,25 +547,24 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
     if (iconButton("##turn", Icon::Refresh, b, v.turntable, "Turntable")) v.turntable = !v.turntable;
     next();
     {
-      // The up axis: "Y" (as the file says) or "Z" (CAD, most STL), lit when Z.
+      // Free orbit: a ball with a tilted ring (a gyroscope), lit when on.
       const ImVec2 p = ImGui::GetCursorScreenPos();
-      if (ImGui::InvisibleButton("##upAxis", ImVec2(b, b))) setViewerZUp(!v.zUp);
-      const bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
-      if (v.zUp || hov || held) {
-        dl->AddRectFilled(p, ImVec2(p.x + b, p.y + b), v.zUp || held ? col::bg4 : col::bg3, px(5));
+      if (ImGui::InvisibleButton("##freeOrbit", ImVec2(b, b))) {
+        v.freeOrbit = !v.freeOrbit;
+        uiStateDirtyAt_ = ImGui::GetTime();
       }
-      const char* label = v.zUp ? "Z" : "Y";
-      const float fs = px(13);
-      const ImVec2 ts = fonts.sansBold->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
-      // The letter with a small arrow up over it.
-      const ImU32 c = v.zUp || hov ? col::text : col::text2;
-      const float cx = p.x + b * 0.5f, ty = p.y + b * 0.5f - ts.y * 0.5f + px(4);
-      dl->AddText(fonts.sansBold, fs, ImVec2(cx - ts.x * 0.5f, ty), c, label);
-      const float ay = p.y + px(4);
-      dl->AddLine(ImVec2(cx, ay), ImVec2(cx, ay + px(4)), c, px(1.3f));
-      dl->AddLine(ImVec2(cx - px(3), ay + px(3)), ImVec2(cx, ay), c, px(1.3f));
-      dl->AddLine(ImVec2(cx + px(3), ay + px(3)), ImVec2(cx, ay), c, px(1.3f));
-      if (hov) tooltip(v.zUp ? "Up axis: Z  (click: Y up)" : "Up axis: Y  (click: Z up)");
+      const bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+      if (v.freeOrbit || hov || held) {
+        dl->AddRectFilled(p, ImVec2(p.x + b, p.y + b), v.freeOrbit || held ? col::bg4 : col::bg3, px(5));
+      }
+      const ImU32 c = v.freeOrbit || hov ? col::text : col::text2;
+      const ImVec2 cc(p.x + b * 0.5f, p.y + b * 0.5f);
+      dl->AddCircle(cc, px(6.5f), c, 0, px(1.3f));
+      dl->AddEllipse(cc, ImVec2(px(10), px(3.5f)), c, -0.5f, 0, px(1.3f));
+      if (hov) {
+        tooltip(v.freeOrbit ? "Free orbit: turns over the top and rolls, like ZBrush / CAD  (click: keep the floor level)"
+                            : "Turntable orbit: the floor stays level  (click: free orbit, like ZBrush / CAD)");
+      }
     }
   }
   // Size of the grid cell and the triangle count, bottom right.
@@ -378,11 +590,18 @@ void App::drawViewer(ImVec2 pos, ImVec2 size) {
                     formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str(),
                     formatLength(v.gridStep, metric).c_str());
     }
+    // (the UVs: no floor grid to tell the size of)
+    if (uvMode) {
+      if (viewerOnly_) buf[0] = 0;
+      else std::snprintf(buf, sizeof buf, "%s tris", formatCount(static_cast<int64_t>(v.mesh.indexCount / 3)).c_str());
+    }
     const ImVec2 ts = fonts.mono->CalcTextSizeA(fs, FLT_MAX, 0, buf);
     dl->AddText(fonts.mono, fs, ImVec2(end.x - ts.x - px(12), bottom - ts.y - px(12)), col::text3, buf);
   }
-  const float cube = px(84);
-  navCube("##cube", ImVec2(end.x - cube - px(8), pos.y + px(8)), cube, v.camera.viewMatrix(), v.camera);
+  if (!uvMode) {
+    const float cube = px(84);
+    navCube("##cube", ImVec2(end.x - cube - px(8), pos.y + px(8)), cube, v.camera.viewMatrix(), v.camera);
+  }
   if (timelineH > 0.0f) drawTimeline(ImVec2(pos.x, bottom), size.x);
 }
 
@@ -447,9 +666,36 @@ void App::drawAssetInfo(const Asset& a) {
       ImGui::EndMenu();
     }
     ImGui::Separator();
-    if (menuItem("Remove from Library", Icon::Close, "Del")) removeFromLibrary({a.id});
+    if (a.hidden) {
+      if (menuItem("Restore", Icon::Refresh)) restoreFromTrash({a.id});
+    } else if (menuItem("Move to Trash", Icon::Close, "Del")) {
+      removeFromLibrary({a.id});
+    }
     if (menuItem("Delete File...", Icon::Trash, "Shift+Del")) confirmDelete_ = {a.id};
     ImGui::EndPopup();
+  }
+  // The library's thumbnail from the view as it is now (its angle, shading,
+  // AO, materials); a thumbnail set so: back to the automatic one.
+  {
+    const bool can = canThumbFromView(a.id);
+    const bool custom = customThumbs_.count(a.id) != 0;
+    const float tw = custom ? bw : w;
+    ImGui::BeginDisabled(!can);
+    if (button("Thumbnail from View", false, tw, Icon::Frame, true)) thumbnailFromView(a.id);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      if (can) thumbFrameHint_ = true;
+      tooltip(can ? "The library's picture of this model: the view's middle square, as it's shown now"
+                  : "Open the model in the view first");
+    }
+    if (custom) {
+      ImGui::SameLine(0, px(8));
+      const ImVec2 bp = ImGui::GetCursorScreenPos();
+      dl->AddRect(bp, ImVec2(bp.x + px(34), bp.y + px(30)), col::line, px(5));
+      if (iconButton("##thumbReset", Icon::Refresh, px(30), false, "Back to the automatic thumbnail")) {
+        resetThumbnail(a.id);
+      }
+    }
   }
   ImGui::Dummy(ImVec2(0, px(6)));
 
@@ -575,8 +821,12 @@ void App::drawSetInfo(int64_t setId) {
   ImGui::PushFont(nullptr, px(16));
   ImGui::TextUnformatted(s->name.c_str());
   ImGui::PopFont();
-  dimText(("Set of " + std::to_string(members.size()) + (members.size() == 1 ? " model" : " models") +
-           ", laid out side by side in the view").c_str());
+  dimText(s->inPlace ? ("Set of " + std::to_string(members.size()) + " parts of one model, put together where they are")
+                           .c_str()
+                     : ("Set of " + std::to_string(members.size()) + (members.size() == 1 ? " model" : " models") +
+                        ", laid out side by side in the view")
+                           .c_str());
+  if (s->inPlace) dimText("Pick several parts (Ctrl / Shift) to see just them.");
   ImGui::Dummy(ImVec2(0, px(6)));
   const float cw = (w - px(8)) * 0.5f;
   statCard("TOTAL TRIANGLES", viewer_.statsValid ? formatCount(viewer_.stats.triangles) : std::string("—"), cw);
@@ -586,7 +836,9 @@ void App::drawSetInfo(int64_t setId) {
     char buf[96];
     const glm::vec3 d = viewer_.stats.size;
     std::snprintf(buf, sizeof buf, "%.2f x %.2f x %.2f", d.x, d.y, d.z);
-    statCard(viewer_.stats.metric ? "LAYOUT SIZE (M)" : "LAYOUT SIZE (FILE UNITS)", buf, w);
+    statCard(s->inPlace ? (viewer_.stats.metric ? "SIZE (M)" : "SIZE (FILE UNITS)")
+                        : (viewer_.stats.metric ? "LAYOUT SIZE (M)" : "LAYOUT SIZE (FILE UNITS)"),
+             buf, w);
   }
   ImGui::Dummy(ImVec2(0, px(6)));
   const bool inside = source_.kind == SourceKind::Set && source_.id == setId;
@@ -618,6 +870,18 @@ void App::drawMultiInfo(const std::vector<int64_t>& ids) {
   ImGui::SameLine(0, px(8));
   statCard("TOTAL SIZE", formatBytes(bytes), cw);
   ImGui::Dummy(ImVec2(0, px(6)));
+  if (source_.kind == SourceKind::Trash) {
+    if (button("Restore", true, w, Icon::Refresh, true)) restoreFromTrash(ids);
+    ImGui::Dummy(ImVec2(0, px(2)));
+    if (button("Delete Files...", false, w, Icon::Trash, true)) confirmDelete_ = ids;
+    (void)dl;
+    return;
+  }
+  if (button("Merge into One  (Ctrl+M)", true, w, Icon::Layers, true)) {
+    mergeAssets_ = ids;
+    mergeOpen_ = true;
+  }
+  ImGui::Dummy(ImVec2(0, px(2)));
   if (button("Add to Collection", false, w, Icon::Collection, true)) ImGui::OpenPopup("##multiCol");
   if (ImGui::BeginPopup("##multiCol")) {
     collectionMenuItems(ids);
@@ -626,7 +890,7 @@ void App::drawMultiInfo(const std::vector<int64_t>& ids) {
   ImGui::Dummy(ImVec2(0, px(2)));
   if (button("Make a Set  (Ctrl+G)", false, w, Icon::Layers, true)) newSetFrom(ids);
   ImGui::Dummy(ImVec2(0, px(2)));
-  if (button("Remove from Library", false, w, Icon::Close, true)) removeFromLibrary(ids);
+  if (button("Move to Trash  (Del)", false, w, Icon::Close, true)) removeFromLibrary(ids);
   ImGui::Dummy(ImVec2(0, px(2)));
   if (button("Delete Files...", false, w, Icon::Trash, true)) confirmDelete_ = ids;
   (void)dl;

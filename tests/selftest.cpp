@@ -1,6 +1,7 @@
 // Checks of the core without a window: the loaders (files written to a
 // temp folder), the render mesh, the library (a fresh database) and the
 // folder scan. Prints FAIL lines; exit code 1 if any.
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -8,10 +9,13 @@
 #include <map>
 #include <string>
 
+#include "camera.h"
 #include "jobs.h"
 #include "library.h"
+#include "mesh_export.h"
 #include "model_loader.h"
 #include "scanner.h"
+#include "stb/stb_image_write.h"
 #include "util.h"
 
 namespace {
@@ -139,6 +143,20 @@ int main() {
   write(models / L"notes.txt", "not a model");
   write(models / L".hidden" / L"skip.obj", kCubeObj);
 
+  // --- camera: turntable keeps the floor level, free orbit goes over the top ---
+  {
+    auto upY = [](const Camera& c) { return glm::vec3(glm::inverse(c.viewMatrix())[1]).y; };
+    Camera t;
+    t.orbit(0.0f, 600.0f);  // (0.006 rad a pixel: 3.6 rad, past the pole)
+    check(upY(t) >= -1e-4f, "camera: turntable stops at the top (never upside down)");
+    Camera f;
+    f.setFreeOrbit(true);
+    f.orbit(0.0f, 600.0f);
+    check(upY(f) < -0.5f, "camera: free orbit turns over the top (upside down)");
+    f.setFreeOrbit(false);
+    check(upY(f) >= -1e-4f, "camera: back to turntable, level again");
+  }
+
   // --- loaders ---
   {
     Model m;
@@ -171,8 +189,125 @@ int main() {
       loadModel(pathU8(models / L"tri.stl"), t, e2);
       check(buildRenderMesh(t).edges.size() == 6, "render mesh: a triangle's 3 edges");
     }
+    {
+      // The UV layout: the quads' sides (no diagonals) between UV vertices;
+      // a seam's side twice (once on each side), a shared one once.
+      const std::string quads =
+          "v 0 0 0\nv 1 0 0\nv 2 0 0\nv 0 1 0\nv 1 1 0\nv 2 1 0\n"
+          "vt 0 0\nvt 0.4 0\nvt 0.4 1\nvt 0 1\nvt 0.6 0\nvt 1 0\nvt 1 1\nvt 0.6 1\n";
+      Model seam, shared, plain;
+      std::string e3;
+      loadModelFromMemory(quads + "f 1/1 2/2 5/3 4/4\nf 2/5 3/6 6/7 5/8\n", ".obj", seam, e3, {}, {}, false, false, true);
+      loadModelFromMemory(quads + "f 1/1 2/2 5/3 4/4\nf 2/2 3/6 6/7 5/3\n", ".obj", shared, e3, {}, {}, false, false, true);
+      loadModelFromMemory(quads + "f 1/1 2/2 5/3 4/4\nf 2/5 3/6 6/7 5/8\n", ".obj", plain, e3, {}, {}, false, true, false);
+      const RenderMesh rs = buildRenderMesh(seam), rh = buildRenderMesh(shared), rp = buildRenderMesh(plain);
+      check(rs.uvEdges.size() == 16 && rs.parts.size() == 1 && rs.parts[0].uvEdgeCount == 16 &&
+                rs.uvs.size() == rs.vertices.size() / 3,
+            "uv layout: two quads' sides, the seam on both");
+      check(rh.uvEdges.size() == 14, "uv layout: a side the quads share in UV, once");
+      check(rp.uvEdges.empty() && rp.uvs.empty(), "uv layout: none unless asked for");
+      bool inSquare = true;
+      for (size_t k = 0; k < rs.uvEdges.size(); ++k) {
+        const float u = rs.uvs[rs.uvEdges[k] * 2], w = rs.uvs[rs.uvEdges[k] * 2 + 1];
+        inSquare &= u >= 0.0f && u <= 1.0f && w >= 0.0f && w <= 1.0f;
+      }
+      check(inSquare, "uv layout: its lines' ends on the UVs");
+    }
+    {
+      // A big mesh's normals worked out in blocks on several threads: a flat
+      // grid (with a fold along one line) comes out as one mesh would.
+      Model g;
+      SubMesh s;
+      const uint32_t n = 320;  // 204,800 triangles: past the size that's split
+      for (uint32_t y = 0; y <= n; ++y) {
+        for (uint32_t x = 0; x <= n; ++x) s.positions.emplace_back(float(x), float(y), x > n / 2 ? float(x - n / 2) : 0.0f);
+      }
+      for (uint32_t y = 0; y < n; ++y) {
+        for (uint32_t x = 0; x < n; ++x) {
+          const uint32_t a = y * (n + 1) + x, b = a + 1, c = a + n + 1, d = c + 1;
+          s.indices.insert(s.indices.end(), {a, b, d, a, d, c});
+        }
+      }
+      g.meshes.push_back(s);
+      const RenderMesh r = buildRenderMesh(g);
+      bool flat = true, bent = true;
+      for (size_t v = 0; v < r.vertices.size(); v += 6) {
+        const float* p = &r.vertices[v];
+        if (p[0] < n / 2) flat &= p[3] == 0.0f && p[4] == 0.0f && p[5] == 1.0f;
+        if (p[0] > n / 2) bent &= std::fabs(p[3] + 0.70710677f) < 1e-5f && std::fabs(p[5] - 0.70710677f) < 1e-5f;
+      }
+      // (the fold is 45 degrees, past the 40 of the smoothing: its line has two of each vertex)
+      check(flat && bent && r.vertices.size() / 6 == size_t(n + 1) * (n + 1) + (n + 1) && r.indices.size() == s.indices.size(),
+            "render mesh: a big mesh's normals in blocks");
+    }
     ModelStats st = modelStats(m, rm);
     check(st.size == glm::vec3(2), "stats: size 2x2x2");
+  }
+  {
+    // An OBJ read in pieces (a thread each): cut after every line, it must
+    // read as whole. Indices counted back ("f -4 -3 -1") and the material
+    // in use cross from piece to piece; numbers in their many spellings.
+    const std::string obj =
+        "v 1.5e-3 -0.000123456 +2\n"
+        "v 3. .5 1e2\n"
+        "v -923.03338623 0 1E+1\n"
+        "v 0.12345678901234567890 1 0\n"
+        "usemtl A\n"
+        "o First\n"
+        "f 1 2 3\n"
+        "usemtl B\n"
+        "f -4 -3 -1\n"
+        "o Second\n"
+        "f 2 3 4\n";
+    auto load = [&](size_t piece, Model& m) {
+      const size_t before = gObjPieceBytes;
+      gObjPieceBytes = piece;
+      std::string err;
+      const bool ok = loadModelFromMemory(obj, ".obj", m, err, {}, {}, false, true);
+      gObjPieceBytes = before;
+      return ok;
+    };
+    Model whole, cut;
+    check(load(size_t(32) << 20, whole) && load(1, cut), "OBJ in pieces: loads");
+    auto same = [](const Model& a, const Model& b) {
+      if (a.meshes.size() != b.meshes.size() || a.materialList.size() != b.materialList.size()) return false;
+      for (size_t i = 0; i < a.meshes.size(); ++i) {
+        const SubMesh &x = a.meshes[i], &y = b.meshes[i];
+        if (x.name != y.name || x.positions != y.positions || x.indices != y.indices || x.edges != y.edges ||
+            x.triMaterials != y.triMaterials) {
+          return false;
+        }
+      }
+      return true;
+    };
+    check(same(whole, cut), "OBJ in pieces: the same as whole");
+    {
+      // From the file (each thread reads its own piece of it): pieces of a
+      // byte, of a few (cut inside lines), and of more than the file.
+      write(root / L"pieces" / L"p.obj", obj);
+      bool allSame = true;
+      for (size_t piece : {size_t(1), size_t(7), size_t(64), size_t(32) << 20}) {
+        const size_t before = gObjPieceBytes;
+        gObjPieceBytes = piece;
+        Model f;
+        std::string err;
+        allSame &= loadModel(pathU8(root / L"pieces" / L"p.obj"), f, err, {}, false, true) && same(whole, f);
+        gObjPieceBytes = before;
+      }
+      check(allSame, "OBJ in pieces from the file: the same as whole");
+    }
+    const bool two = cut.meshes.size() == 2;
+    check(two && cut.meshes[0].name == "First" && cut.meshes[1].name == "Second", "OBJ in pieces: the objects");
+    check(two && cut.meshes[0].indices == std::vector<uint32_t>{0, 1, 2, 0, 1, 3} &&
+              cut.meshes[0].positions.size() == 4 && cut.meshes[0].positions[3] == glm::vec3(0.12345679f, 1, 0),
+          "OBJ in pieces: indices counted back from a later piece");
+    check(two && cut.meshes[0].triMaterials == std::vector<int32_t>{0, 1} &&
+              cut.meshes[1].triMaterials == std::vector<int32_t>{1},
+          "OBJ in pieces: the material carries over to the next piece");
+    check(two && cut.meshes[0].positions[0] == glm::vec3(1.5e-3f, -0.000123456f, 2.0f) &&
+              cut.meshes[0].positions[1] == glm::vec3(3.0f, 0.5f, 100.0f) &&
+              cut.meshes[0].positions[2] == glm::vec3(-923.03338623f, 0.0f, 10.0f),
+          "OBJ: numbers read right (exponents, a sign, a bare point, too many digits)");
   }
   {
     Model m;
@@ -181,6 +316,68 @@ int main() {
     check(m.triangleCount() == 1 && m.metric, "glTF: one triangle, meters");
     check(!m.meshes.empty() && m.meshes[0].name == "Tri", "glTF: node name");
     check(!m.meshes.empty() && m.meshes[0].positions[0].y == 2.0f, "glTF: node translation applied");
+  }
+  {
+    // Materials: an OBJ quad (two triangles) whose .mtl gives one triangle a
+    // color and the other a picture (a 2x2 PNG, found in "textures" by its
+    // name alone though the .mtl says another folder).
+    const std::filesystem::path dir = root / L"mat";
+    write(dir / L"quad.obj",
+          "mtllib quad.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n"
+          "usemtl Painted\nf 1/1 2/2 3/3\nusemtl Red\nf 1/1 3/3 4/4\nusemtl Painted\nf 1/1 2/2 4/4\n");
+    write(dir / L"quad.mtl",
+          "newmtl Red\nKd 1 0 0\nd 0.5\n\nnewmtl Painted\nKd 1 1 1\nmap_Kd -s 1 1 1 C:\\elsewhere\\checker.png\n");
+    std::filesystem::create_directories(dir / L"textures");
+    const unsigned char px[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+    stbi_write_png(pathU8(dir / L"textures" / L"checker.png").c_str(), 2, 2, 4, px, 8);
+    Model plain, m;
+    std::string err;
+    check(loadModel(pathU8(dir / L"quad.obj"), plain, err) && plain.materialList.empty() &&
+              plain.meshes[0].cornerUVs.empty() && plain.meshes[0].triMaterials.empty(),
+          "materials: not asked for, not loaded");
+    check(loadModel(pathU8(dir / L"quad.obj"), m, err, {}, false, true), ("materials: OBJ loads: " + err).c_str());
+    check(m.materialList.size() == 2 && m.materialList[0].name == "Painted" && m.materialList[1].name == "Red",
+          "materials: OBJ's two, in the order used");
+    check(m.materialList.size() == 2 && m.materialList[1].color == glm::vec4(1, 0, 0, 0.5f) &&
+              m.materialList[1].texture < 0,
+          "materials: Kd and d");
+    check(m.textures.size() == 1 && m.materialList.size() == 2 && m.materialList[0].texture == 0 &&
+              m.textures[0]->width == 2 && m.textures[0]->rgba[4] == 0 && m.textures[0]->rgba[5] == 255,
+          "materials: map_Kd read (options skipped, found by name)");
+    check(!m.meshes.empty() && m.meshes[0].triMaterials == std::vector<int32_t>{0, 1, 0},
+          "materials: each triangle's");
+    check(!m.meshes.empty() && m.meshes[0].cornerUVs.size() == 9 && m.meshes[0].cornerUVs[0] == glm::vec2(0, 1) &&
+              m.meshes[0].cornerUVs[2] == glm::vec2(1, 0),
+          "materials: UVs per corner, v flipped");
+    const RenderMesh rm = buildRenderMesh(m);
+    check(rm.materials.size() == 2 && rm.textures.size() == 1 && rm.uvs.size() == rm.vertices.size() / 6 * 2,
+          "materials: the render mesh carries them, a UV per vertex");
+    const bool grouped = rm.parts.size() == 1 && rm.parts[0].groups.size() == 2 &&
+                         rm.parts[0].groups[0].material == 0 && rm.parts[0].groups[0].indexCount == 6 &&
+                         rm.parts[0].groups[1].material == 1 && rm.parts[0].groups[1].indexCount == 3 &&
+                         rm.parts[0].groups[1].firstIndex == 6;
+    check(grouped, "materials: the triangles in runs of one material");
+    // Two of it on a table: the second's materials and pictures after the first's.
+    std::vector<RenderMesh> two{buildRenderMesh(m), buildRenderMesh(m)};
+    const RenderMesh table = layoutOnTable(two, {"a", "b"});
+    check(table.materials.size() == 4 && table.textures.size() == 2 && table.materials[2].texture == 1 &&
+              table.uvs.size() == table.vertices.size() / 6 * 2 && table.parts.size() == 2 &&
+              table.parts[1].groups.size() == 2 && table.parts[1].groups[0].material == 2 &&
+              table.parts[1].groups[0].firstIndex == table.parts[1].firstIndex,
+          "materials: a set's table keeps each model's");
+
+    // glTF: the base color factor, per primitive.
+    std::string gltf = triangleGltf();
+    gltf.insert(gltf.rfind('}'), R"(,"materials":[{"name":"Paint","pbrMetallicRoughness":{"baseColorFactor":[0.2,0.4,0.6,1]}}])");
+    const size_t at = gltf.find(R"("attributes":{"POSITION":0})");
+    gltf.insert(at + std::strlen(R"("attributes":{"POSITION":0})"), R"(,"material":0)");
+    write(dir / L"tri.gltf", gltf);
+    Model g;
+    check(loadModel(pathU8(dir / L"tri.gltf"), g, err, {}, false, true), ("materials: glTF loads: " + err).c_str());
+    check(g.materialList.size() == 1 && g.materialList[0].name == "Paint" &&
+              glm::length(g.materialList[0].color - glm::vec4(0.2f, 0.4f, 0.6f, 1.0f)) < 1e-6f,
+          "materials: glTF's base color");
+    check(!g.meshes.empty() && g.meshes[0].triMaterials == std::vector<int32_t>{0}, "materials: glTF's per primitive");
   }
   {
     // Animation: the clip, the rig, and the pose at a time.
@@ -422,6 +619,17 @@ int main() {
     st.triangles = 12;
     lib.setAnalysis(id, st, lib.assets()[0].mtime);
     check(!lib.find(id)->needsAnalysis() && lib.find(id)->triangles == 12, "analysis stored");
+    {
+      // A failed analysis: no numbers of an earlier one beside its error;
+      // a lack of memory is worth another try, a broken file isn't.
+      const int64_t other = lib.assets()[1].id;
+      lib.setAnalysis(other, st, lib.assets()[1].mtime);
+      lib.setAnalysisError(other, "The file is too big for the free memory (needs about 9 MB).", lib.assets()[1].mtime);
+      check(lib.find(other)->triangles == -1 && lib.find(other)->parts == -1, "failed analysis: earlier numbers gone");
+      check(isOutOfMemoryError(lib.find(other)->error) && isOutOfMemoryError("Not enough memory to open this file.") &&
+                !isOutOfMemoryError("No triangles found in the file."),
+            "failed analysis: lack of memory told apart");
+    }
     const int64_t c = lib.createCollection("Props");
     lib.addToCollection(c, {id});
     check(lib.inCollection(c, id) && lib.collectionSize(c) == 1, "collection membership");
@@ -557,25 +765,102 @@ int main() {
     check(again.setSize(bolts) == 2 && again.setInCollection(hs, bolts), "sets: members and collection persisted");
     again.forget({a});
     check(again.setSize(bolts) == 1, "sets: a forgotten model leaves its sets");
-    // A set always lives in a collection.
-    check(!again.removeSetFromCollection(hs, bolts) && again.setInCollection(hs, bolts),
-          "sets: a set can't leave its last collection");
+    // A set stands on its own or is in collections.
+    check(again.removeSetFromCollection(hs, bolts) && !again.setInCollection(hs, bolts) &&
+              again.collectionCountOfSet(bolts) == 0 && again.findSet(bolts) && again.setSize(bolts) == 1,
+          "sets: a set can leave its last collection and stand on its own");
+    check(!again.removeSetFromCollection(hs, bolts), "sets: leaving a collection it isn't in: false");
     const int64_t shelf = again.createCollection("Shelf");
     again.addSetToCollection(shelf, bolts);
-    check(again.removeSetFromCollection(hs, bolts) && !again.setInCollection(hs, bolts),
-          "sets: it can leave one when it's in another");
     again.addSetToCollection(hs, bolts);
     again.deleteCollection(hs);
-    check(again.findSet(bolts) != nullptr, "sets: deleting a collection keeps its sets that are elsewhere too");
-    const int64_t loose = again.createSet("Loose");
-    check(again.adoptLooseSets("Sets") == 1 && again.collectionCountOfSet(loose) == 1,
-          "sets: a set in no collection is put in one");
+    check(again.findSet(bolts) && again.setInCollection(shelf, bolts), "sets: deleting a collection keeps its sets");
     again.deleteCollection(shelf);
-    check(!again.findSet(bolts) && again.find(b) != nullptr,
-          "sets: a collection deleted takes the sets only it had (models stay)");
-    check(again.findSet(loose) != nullptr, "sets: sets in other collections stay");
-    again.deleteSet(loose);
-    check(!again.findSet(loose), "sets: deleting a set");
+    check(again.findSet(bolts) && again.collectionCountOfSet(bolts) == 0 && again.find(b) != nullptr,
+          "sets: deleting a set's last collection leaves it on its own (models stay)");
+    const int64_t loose = again.createSet("Loose");
+    again.close();
+    Library third;
+    check(third.open(root / L"sets.db", err), "sets: library reopens again");
+    check(third.findSet(loose) && third.findSet(bolts) && third.collectionCountOfSet(loose) == 0 &&
+              third.collectionCountOfSet(bolts) == 0,
+          "sets: sets on their own stay that way when reopened");
+    third.deleteSet(loose);
+    check(!third.findSet(loose), "sets: deleting a set");
+    // A set in place (a model broken apart) keeps being one.
+    check(!third.findSet(bolts)->inPlace, "sets: not in place by default");
+    third.setSetInPlace(bolts, true);
+    third.close();
+    Library fourth;
+    check(fourth.open(root / L"sets.db", err) && fourth.findSet(bolts) && fourth.findSet(bolts)->inPlace,
+          "sets: in place persisted");
+    fourth.deleteSet(bolts);
+    const int64_t fresh = fourth.createSet("Fresh");
+    check(!fourth.findSet(fresh)->inPlace, "sets: a new set (its id maybe reused) isn't in place");
+  }
+
+  // --- break into set: loose parts, written as GLB / STL, read back in place ---
+  {
+    // Two cubes apart, the first with its corners split (as glTF does at
+    // hard edges: same positions, different vertices) and normals per corner.
+    SubMesh m;
+    m.name = "two";
+    auto cube = [&](glm::vec3 o, bool split) {
+      const glm::vec3 c[8] = {o + glm::vec3(0, 0, 0), o + glm::vec3(1, 0, 0), o + glm::vec3(1, 1, 0), o + glm::vec3(0, 1, 0),
+                              o + glm::vec3(0, 0, 1), o + glm::vec3(1, 0, 1), o + glm::vec3(1, 1, 1), o + glm::vec3(0, 1, 1)};
+      const int f[6][4] = {{0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {1, 2, 6, 5}, {0, 4, 7, 3}};
+      const uint32_t base = static_cast<uint32_t>(m.positions.size());
+      if (!split) m.positions.insert(m.positions.end(), c, c + 8);
+      for (const auto& q : f) {
+        const glm::vec3 n = glm::normalize(glm::cross(c[q[1]] - c[q[0]], c[q[2]] - c[q[0]]));
+        uint32_t v[4];
+        for (int k = 0; k < 4; ++k) {
+          if (split) {
+            v[k] = static_cast<uint32_t>(m.positions.size());
+            m.positions.push_back(c[q[k]]);
+          } else {
+            v[k] = base + q[k];
+          }
+        }
+        for (int t : {0, 1, 2, 0, 2, 3}) {
+          m.indices.push_back(v[t]);
+          m.cornerNormals.push_back(n);
+        }
+      }
+    };
+    cube(glm::vec3(0.0f), true);
+    cube(glm::vec3(5.0f, 0.0f, 0.0f), false);
+    bool tooMany = false;
+    size_t count = 0;
+    std::vector<SubMesh> parts = splitLooseParts(m, "Box", 10, tooMany, count);
+    check(!tooMany && count == 2 && parts.size() == 2, "break: two loose parts (split corners stay one part)");
+    check(parts.size() == 2 && parts[0].indices.size() == 36 && parts[1].indices.size() == 36 &&
+              parts[0].cornerNormals.size() == 36 && parts[1].positions.size() == 8,
+          "break: each part whole and compact");
+    check(parts.size() == 2 && parts[0].name == "Box 01" && parts[1].name == "Box 02", "break: parts named in order");
+    splitLooseParts(m, "Box", 1, tooMany, count);
+    check(tooMany && count == 2, "break: more parts than allowed refused");
+    check(fileNameFor("a/b:c?", "x") == "a_b_c_" && fileNameFor(" . ", "x") == "x", "break: file names made safe");
+    if (parts.size() == 2) {
+      const std::filesystem::path glb = root / L"part.glb", stl = root / L"part.stl";
+      std::string e1, e2;
+      check(writeGlb(glb, parts[1], e1) && writeStl(stl, parts[1], e2), "break: GLB and STL written");
+      Model g, s;
+      std::string err;
+      check(loadModel(pathU8(glb), g, err) && g.metric && g.triangleCount() == 12, "break: the GLB reads back (meters)");
+      check(loadModel(pathU8(stl), s, err) && !s.metric && s.triangleCount() == 12, "break: the STL reads back");
+      // In place: the second cube stays 5 to the right.
+      auto minX = [](const Model& md) {
+        float x = 1e30f;
+        for (const SubMesh& sm : md.meshes) {
+          for (const glm::vec3& p : sm.positions) x = std::min(x, p.x);
+        }
+        return x;
+      };
+      check(std::fabs(minX(g) - 5.0f) < 1e-5f && std::fabs(minX(s) - 5.0f) < 1e-5f, "break: parts stay where they were");
+      // Hard edges kept: 6 faces x 4 corners with their own normals.
+      check(!g.meshes.empty() && g.meshes[0].positions.size() == 24, "break: the GLB keeps its hard edges");
+    }
   }
 
   // --- a missing file found again (relink) ---

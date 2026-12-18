@@ -271,6 +271,7 @@ int main() {
   if (startLock) ReleaseMutex(startLock);
 
   int frame = 0;
+  bool swapUncapped = false;  // vsync off now (glfwSwapInterval(1) above)
   while (!glfwWindowShouldClose(window) && !app.wantsQuit()) {
     // Frames only while something moves or just after input; otherwise
     // asleep until an event (background work wakes it with its results),
@@ -279,9 +280,20 @@ int main() {
       glfwWaitEventsTimeout(0.5);
       continue;
     }
+    // Uncapped (Settings > Viewer): no vsync, no waiting: a frame as soon as
+    // the last one is done.
+    const bool uncapped = app.uncappedFrames();
+    if (uncapped != swapUncapped) {
+      glfwSwapInterval(uncapped ? 0 : 1);
+      swapUncapped = uncapped;
+    }
     const double interval = app.frameInterval();
     const bool fresh = glfwGetTime() - g_lastInput < 1.0 || frame < 10 || !opts.shotPath.empty();
-    glfwWaitEventsTimeout(interval > 0.0 ? interval : fresh ? 1.0 / 30.0 : 1.0);
+    if (uncapped) {
+      glfwPollEvents();
+    } else {
+      glfwWaitEventsTimeout(interval > 0.0 ? interval : fresh ? 1.0 / 30.0 : 1.0);
+    }
     int w, h;
     drawFrame(window, w, h);
     ++frame;

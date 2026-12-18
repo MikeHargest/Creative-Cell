@@ -17,16 +17,16 @@ namespace {
 #define CC_AO_FOR_FRAGMENT                                                   \
   "uniform int uAOOn;\n"                                                     \
   "uniform sampler2D uAO;\n"                                                 \
-  "uniform sampler2D uAOGeom;\n"                                             \
+  "uniform sampler2D uAODepth;\n"                                            \
   "float aoForFragment(float viewZ) {\n"                                     \
   "  ivec2 size = textureSize(uAO, 0);\n"                                    \
   "  ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), size - 1);\n"         \
-  "  float best = abs(texelFetch(uAOGeom, p, 0).w - viewZ);\n"               \
+  "  float best = abs(texelFetch(uAODepth, p, 0).r - viewZ);\n"              \
   "  float ao = texelFetch(uAO, p, 0).r;\n"                                  \
   "  for (int y = -1; y <= 1; ++y) {\n"                                      \
   "    for (int x = -1; x <= 1; ++x) {\n"                                    \
   "      ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);\n"            \
-  "      float z = texelFetch(uAOGeom, q, 0).w;\n"                           \
+  "      float z = texelFetch(uAODepth, q, 0).r;\n"                          \
   "      if (z == 0.0) continue;\n"                                          \
   "      float d = abs(z - viewZ);\n"                                        \
   "      if (d < best) { best = d; ao = texelFetch(uAO, q, 0).r; }\n"        \
@@ -59,18 +59,41 @@ namespace {
   "  return m;\n"                                                                       \
   "}\n"
 
+// The surface's material (a run of triangles drawn with one): its color and
+// picture (sRGB texture, read linear), as linear RGB. A masked picture's
+// holes aren't drawn. uMatOn 0: no material (the view's own grey).
+#define CC_MATERIAL                                             \
+  "in vec2 vUv;\n"                                              \
+  "uniform int uMatOn;\n"                                       \
+  "uniform vec4 uMatColor;\n"                                   \
+  "uniform int uMatTexOn;\n"                                    \
+  "uniform sampler2D uMatTex;\n"                                \
+  "uniform float uMatCutoff;\n"                                 \
+  "vec3 materialColor() {\n"                                    \
+  "  vec4 c = uMatColor;\n"                                     \
+  "  if (uMatTexOn != 0) {\n"                                   \
+  "    vec4 t = texture(uMatTex, vUv);\n"                       \
+  "    if (t.a < uMatCutoff) discard;\n"                        \
+  "    c *= t;\n"                                               \
+  "  }\n"                                                       \
+  "  return c.rgb;\n"                                           \
+  "}\n"
+
 // Clay: a matte light grey, lit by a key light from the upper left, a soft
 // fill and a rim — reads the shape without any color.
 const char* kSolidVs = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
+layout(location = 4) in vec2 aUv;
 )GLSL" CC_SKIN R"GLSL(
 uniform mat4 uView, uProj;
 out vec3 vN;
 out vec3 vViewPos;
+out vec2 vUv;
 void main() {
   mat4 S = skinMatrix();
   vN = mat3(S) * aNrm;
+  vUv = aUv;
   vec4 vp = uView * (S * vec4(aPos, 1.0));
   vViewPos = vp.xyz;
   gl_Position = uProj * vp;
@@ -88,7 +111,7 @@ uniform vec3 uBase;
 uniform float uTint;
 uniform int uMatcapOn;
 uniform sampler2D uMatcap;
-)GLSL" CC_AO_FOR_FRAGMENT R"GLSL(
+)GLSL" CC_AO_FOR_FRAGMENT CC_MATERIAL R"GLSL(
 out vec4 oColor;
 vec2 matcapUv(vec3 nv) {
   vec3 I = normalize(-vViewPos);  // to the eye
@@ -104,8 +127,11 @@ void main() {
   vec3 n = normalize(vN);
   if (!gl_FrontFacing) n = -n;
   vec3 nv = normalize(mat3(uView) * n);
+  // A material's color as shown on screen (Clay's grey is one too).
+  vec3 base = uMatOn != 0 ? pow(materialColor(), vec3(1.0 / 2.2)) : uBase;
   if (uMatcapOn != 0) {
     vec3 m = texture(uMatcap, matcapUv(nv)).rgb;
+    if (uMatOn != 0) m *= base;  // (tinted, as Blender's solid view does)
     if (uAOOn != 0) m *= pow(aoForFragment(vViewZ), 2.0);
     if (!gl_FrontFacing) m *= 0.55;
     oColor = vec4(mix(m, vec3(1.0), uTint), 1.0);
@@ -125,7 +151,7 @@ void main() {
     l *= ao;
     spec *= ao;
   }
-  vec3 c = uBase * l + spec;
+  vec3 c = base * l + spec;
   if (!gl_FrontFacing) c *= 0.55;
   c = mix(c, vec3(1.0), uTint);
   oColor = vec4(c, 1.0);
@@ -143,6 +169,36 @@ const char* kFlatFs = R"GLSL(#version 330 core
 uniform vec4 uColor;
 out vec4 oColor;
 void main() { oColor = uColor; }
+)GLSL";
+
+// The UV view: points in UV space (stored with V down, the picture's rows)
+// placed on the picture with V up; `uXf`: scale (xy) and offset (zw) to clip space.
+const char* kUvLineVs = R"GLSL(#version 330 core
+layout(location = 0) in vec2 aUv;
+uniform vec4 uXf;
+void main() { gl_Position = vec4(vec2(aUv.x, 1.0 - aUv.y) * uXf.xy + uXf.zw, 0.0, 1.0); }
+)GLSL";
+
+// The picture over the 0..1 square (sRGB: read linear, shown as it is).
+const char* kUvPictureVs = R"GLSL(#version 330 core
+uniform vec4 uXf;
+out vec2 vTex;
+void main() {
+  vec2 c = vec2((gl_VertexID & 1) == 0 ? 0.0 : 1.0, (gl_VertexID & 2) == 0 ? 0.0 : 1.0);
+  vTex = vec2(c.x, 1.0 - c.y);
+  gl_Position = vec4(c * uXf.xy + uXf.zw, 0.0, 1.0);
+}
+)GLSL";
+
+const char* kUvPictureFs = R"GLSL(#version 330 core
+uniform sampler2D uTex;
+uniform float uFade;
+in vec2 vTex;
+out vec4 oColor;
+void main() {
+  vec4 t = texture(uTex, vTex);
+  oColor = vec4(pow(t.rgb, vec3(1.0 / 2.2)), t.a * uFade);
+}
 )GLSL";
 
 // The floor: one big quad, lines worked out per pixel (anti-aliased by
@@ -214,16 +270,19 @@ void main() {
 const char* kLitVs = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
+layout(location = 4) in vec2 aUv;
 )GLSL" CC_SKIN R"GLSL(
 uniform mat4 uView, uProj, uLightViewProj;
 out vec3 vW;
 out vec3 vN;
 out vec4 vLightClip;
 out float vViewZ;
+out vec2 vUv;
 void main() {
   mat4 S = skinMatrix();
   vW = (S * vec4(aPos, 1.0)).xyz;
   vN = mat3(S) * aNrm;
+  vUv = aUv;
   vLightClip = uLightViewProj * vec4(vW, 1.0);
   vec4 vp = uView * vec4(vW, 1.0);
   vViewZ = vp.z;
@@ -241,7 +300,7 @@ uniform vec3 uCamPos;
 uniform sampler2D uShadow;
 uniform float uShadowTexel;
 uniform float uTint;
-)GLSL" CC_AO_FOR_FRAGMENT R"GLSL(
+)GLSL" CC_AO_FOR_FRAGMENT CC_MATERIAL R"GLSL(
 out vec4 oColor;
 float sunSeen(vec3 n, vec3 l) {
   vec3 p = vLightClip.xyz / vLightClip.w * 0.5 + 0.5;
@@ -263,7 +322,7 @@ void main() {
   float ndl = max(dot(N, L), 0.0);
   float sun = ndl > 0.0 ? sunSeen(N, L) : 0.0;
   float ao = uAOOn != 0 ? pow(aoForFragment(vViewZ), 1.6) : 1.0;
-  vec3 albedo = vec3(0.45);
+  vec3 albedo = uMatOn != 0 ? materialColor() : vec3(0.45);
   vec3 sky = mix(vec3(0.05), vec3(0.30), N.y * 0.5 + 0.5);
   float spec = pow(max(dot(N, H), 0.0), 60.0) * 0.35 * ndl * sun;
   float rim = pow(1.0 - max(dot(N, V), 0.0), 5.0) * 0.10;
@@ -295,13 +354,27 @@ void main() {
 const char* kGeomFs = R"GLSL(#version 330 core
 in vec3 vViewPos;
 in vec3 vViewN;
-out vec4 oColor;
+// The normal and the depth in two textures: the occlusion's many samples
+// read only the depth, a quarter of the bytes.
+layout(location = 0) out vec4 oNormal;
+layout(location = 1) out float oDepth;
 void main() {
   vec3 n = normalize(vViewN);
   if (!gl_FrontFacing) n = -n;
-  oColor = vec4(n, vViewPos.z);
+  oNormal = vec4(n, 1.0);
+  oDepth = vViewPos.z;
 }
 )GLSL";
+
+// The view position of a pixel from its depth: the ray through it, scaled
+// to that depth. For a perspective or an orthographic projection the ray's
+// x and y over its z are affine in the pixel's uv, so three pairs of numbers
+// (from the CPU, see rayCoefficients) stand in for the inverse projection.
+#define CC_VIEW_POS                                                          \
+  "uniform vec2 uRayO, uRayX, uRayY;\n"                                      \
+  "vec3 viewPos(vec2 uv, float z) {\n"                                       \
+  "  return z * vec3(uRayO + uv.x * uRayX + uv.y * uRayY, 1.0);\n"           \
+  "}\n"
 
 const char* kFullscreenVs = R"GLSL(#version 330 core
 out vec2 vUv;
@@ -314,16 +387,12 @@ void main() {
 
 const char* kSsaoFs = R"GLSL(#version 330 core
 in vec2 vUv;
-uniform sampler2D uGeom;
+uniform sampler2D uNormal;
+uniform sampler2D uDepth;
 uniform mat4 uProj;
-uniform mat4 uInvProj;
 uniform float uRadius;
 out vec4 oColor;
-vec3 viewPos(vec2 uv, float z) {
-  vec4 p = uInvProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
-  vec3 ray = p.xyz / p.w;
-  return ray * (z / ray.z);
-}
+)GLSL" CC_VIEW_POS R"GLSL(
 // Ground-truth AO (Jimenez et al. 2016; Blender's Eevee does the same): in
 // a few slices through the view ray, the highest the geometry rises on
 // either side (the horizons), and the light the hemisphere over the normal
@@ -334,15 +403,15 @@ const int kSlices = 4;
 const int kSteps = 8;  // per side
 const float PI = 3.14159265;
 void main() {
-  ivec2 size = textureSize(uGeom, 0);
+  ivec2 size = textureSize(uDepth, 0);
   ivec2 pix = ivec2(gl_FragCoord.xy);
-  vec4 g = texelFetch(uGeom, pix, 0);
-  if (g.w == 0.0) {
+  float z0 = texelFetch(uDepth, pix, 0).r;
+  if (z0 == 0.0) {
     oColor = vec4(1.0);
     return;
   }
-  vec3 P = viewPos((vec2(pix) + 0.5) / vec2(size), g.w);
-  vec3 N = normalize(g.xyz);
+  vec3 P = viewPos((vec2(pix) + 0.5) / vec2(size), z0);
+  vec3 N = normalize(texelFetch(uNormal, pix, 0).xyz);
   vec3 V = normalize(-P);
   // The reach in pixels at this depth.
   float persp = uProj[3][3] == 1.0 ? 1.0 : -P.z;
@@ -388,7 +457,7 @@ void main() {
       for (int side = 0; side < 2; ++side) {
         vec2 q = vec2(pix) + 0.5 + (side == 0 ? off : -off);
         if (q.x < 0.0 || q.y < 0.0 || q.x >= float(size.x) || q.y >= float(size.y)) continue;
-        float z = texelFetch(uGeom, ivec2(q), 0).w;
+        float z = texelFetch(uDepth, ivec2(q), 0).r;
         if (z == 0.0) continue;
         vec3 d = viewPos(q / vec2(size), z) - P;
         float dist = length(d);
@@ -421,15 +490,11 @@ void main() {
 const char* kBlurFs = R"GLSL(#version 330 core
 in vec2 vUv;
 uniform sampler2D uSrc;   // the raw occlusion
-uniform sampler2D uGeom;  // view normals and depth
+uniform sampler2D uNormal;  // view normals
+uniform sampler2D uDepth;   // view depth
 out vec4 oColor;
 uniform mat4 uProj;
-uniform mat4 uInvProj;
-vec3 viewPos(vec2 uv, float z) {
-  vec4 p = uInvProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
-  vec3 ray = p.xyz / p.w;
-  return ray * (z / ray.z);
-}
+)GLSL" CC_VIEW_POS R"GLSL(
 // The 4x4 window of the occlusion's pattern, whole pixels (no filtering:
 // each of the 16 turns counted once), only from the pixel's own surface: a
 // neighbour counts as far as it lies in this pixel's plane, within about a
@@ -438,15 +503,17 @@ vec3 viewPos(vec2 uv, float z) {
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
   ivec2 size = textureSize(uSrc, 0);
-  vec4 g = texelFetch(uGeom, p, 0);
-  if (g.w == 0.0) {
+  float z0 = texelFetch(uDepth, p, 0).r;
+  if (z0 == 0.0) {
     oColor = vec4(1.0);
     return;
   }
-  vec3 n = normalize(g.xyz);
-  vec3 P = viewPos((vec2(p) + 0.5) / vec2(size), g.w);
+  vec3 n = normalize(texelFetch(uNormal, p, 0).xyz);
+  vec3 P = viewPos((vec2(p) + 0.5) / vec2(size), z0);
   // One pixel's width at this depth.
-  float pix = (uProj[3][3] == 1.0 ? 1.0 : abs(g.w)) * 2.0 / (uProj[1][1] * float(size.y));
+  float pix = (uProj[3][3] == 1.0 ? 1.0 : abs(z0)) * 2.0 / (uProj[1][1] * float(size.y));
+  // The weights' scales, as factors: exp(-x*x) for the plane and the depth.
+  float kPlane = 1.0 / (pix * 1.5), kDepth = 1.0 / (pix * 4.0);
   // 8x8: each turn of the pattern four times, so that a strip along a
   // crease, a couple of pixels wide, still holds all of them.
   float sum = 0.0, wsum = 0.0;
@@ -457,15 +524,16 @@ void main() {
   for (int y = -4; y < 4; ++y) {
     for (int x = -4; x < 4; ++x) {
       ivec2 q = clamp(p + ivec2(x, y), ivec2(0), size - 1);
-      vec4 gq = texelFetch(uGeom, q, 0);
-      if (gq.w == 0.0) continue;
-      vec3 Q = viewPos((vec2(q) + 0.5) / vec2(size), gq.w);
+      float zq = texelFetch(uDepth, q, 0).r;
+      if (zq == 0.0) continue;
+      vec3 Q = viewPos((vec2(q) + 0.5) / vec2(size), zq);
       float ao = texelFetch(uSrc, q, 0).r;
-      float d = abs(dot(n, Q - P)) / (pix * 1.5);
-      float w = exp(-d * d) * max(dot(n, normalize(gq.xyz)), 0.0);
+      float d = dot(n, Q - P) * kPlane;
+      // (The normals were written normalized.)
+      float w = exp(-d * d) * max(dot(n, texelFetch(uNormal, q, 0).xyz), 0.0);
       sum += ao * w;
       wsum += w;
-      float dz = abs(gq.w - g.w) / (pix * 4.0);
+      float dz = (zq - z0) * kDepth;
       float w2 = exp(-dz * dz);
       any += ao * w2;
       anyW += w2;
@@ -527,6 +595,7 @@ GLuint program(const char* vs, const char* fs) {
 bool gSkinOn = false;
 constexpr int kPaletteUnit = 4;
 constexpr int kMatcapUnit = 5;
+constexpr int kMaterialUnit = 6;
 
 void setMatrices(GLuint prog, const glm::mat4& view, const glm::mat4& proj) {
   glx::UniformMatrix4fv(glx::GetUniformLocation(prog, "uView"), 1, GL_FALSE, glm::value_ptr(view));
@@ -540,14 +609,48 @@ void setMatrices(GLuint prog, const glm::mat4& view, const glm::mat4& proj) {
 
 GLint uloc(GLuint prog, const char* name) { return glx::GetUniformLocation(prog, name); }
 
-void drawParts(const GpuMesh& m, GLenum mode, int solo, GLint tintLoc, int highlight) {
+// `matProg`: a program with CC_MATERIAL, drawn run by run with each run's
+// material (0: the parts whole, no materials; a program that has them gets
+// them off).
+void drawParts(const GpuMesh& m, GLenum mode, int solo, GLint tintLoc, int highlight, GLuint matProg = 0) {
+  GLint on = -1, color = -1, texOn = -1, cutoff = -1;
+  if (matProg) {
+    on = uloc(matProg, "uMatOn");
+    color = uloc(matProg, "uMatColor");
+    texOn = uloc(matProg, "uMatTexOn");
+    cutoff = uloc(matProg, "uMatCutoff");
+  }
+  const bool materials = matProg && m.hasMaterials();
+  auto draw = [&](uint32_t first, uint32_t count) {
+    glDrawElements(mode, static_cast<GLsizei>(count), GL_UNSIGNED_INT,
+                   reinterpret_cast<const void*>(static_cast<uintptr_t>(first) * sizeof(uint32_t)));
+  };
+  if (on >= 0) glx::Uniform1i(on, 0);
   for (size_t i = 0; i < m.parts.size(); ++i) {
     if (solo >= 0 && static_cast<int>(i) != solo) continue;
     if (tintLoc >= 0) glx::Uniform1f(tintLoc, static_cast<int>(i) == highlight ? 0.22f : 0.0f);
     const RenderMesh::Part& p = m.parts[i];
-    glDrawElements(mode, static_cast<GLsizei>(p.indexCount), GL_UNSIGNED_INT,
-                   reinterpret_cast<const void*>(static_cast<uintptr_t>(p.firstIndex) * sizeof(uint32_t)));
+    if (!materials || p.groups.empty()) {
+      if (on >= 0) glx::Uniform1i(on, 0);
+      draw(p.firstIndex, p.indexCount);
+      continue;
+    }
+    for (const RenderMesh::Group& g : p.groups) {
+      const GpuMesh::Material* mat =
+          g.material >= 0 && g.material < static_cast<int32_t>(m.materials.size()) ? &m.materials[g.material] : nullptr;
+      glx::Uniform1i(on, mat ? 1 : 0);
+      if (mat) {
+        glx::Uniform4fv(color, 1, glm::value_ptr(mat->color));
+        glx::Uniform1i(texOn, mat->texture && m.uvVbo ? 1 : 0);
+        glx::Uniform1f(cutoff, mat->alphaCutoff);
+        glx::ActiveTexture(GL_TEXTURE0 + kMaterialUnit);
+        glBindTexture(GL_TEXTURE_2D, mat->texture);
+        glx::ActiveTexture(GL_TEXTURE0);
+      }
+      draw(g.firstIndex, g.indexCount);
+    }
   }
+  if (on >= 0) glx::Uniform1i(on, 0);
 }
 
 // The wireframe: the polygons' edges (after the triangles in the index buffer).
@@ -569,7 +672,13 @@ void GpuMesh::release() {
   if (vbo) glx::DeleteBuffers(1, &vbo);
   if (ebo) glx::DeleteBuffers(1, &ebo);
   if (skinVbo) glx::DeleteBuffers(1, &skinVbo);
-  vao = vbo = ebo = skinVbo = 0;
+  if (uvVbo) glx::DeleteBuffers(1, &uvVbo);
+  if (uvVao) glx::DeleteVertexArrays(1, &uvVao);
+  if (uvEbo) glx::DeleteBuffers(1, &uvEbo);
+  if (!textures.empty()) glDeleteTextures(static_cast<GLsizei>(textures.size()), textures.data());
+  vao = vbo = ebo = skinVbo = uvVbo = uvVao = uvEbo = 0;
+  textures.clear();
+  materials.clear();
   parts.clear();
   vertexCount = indexCount = 0;
 }
@@ -617,7 +726,58 @@ void uploadMesh(const RenderMesh& mesh, GpuMesh& out) {
     glx::EnableVertexAttribArray(3);
     glx::VertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 0, reinterpret_cast<const void*>(slotBytes));
   }
+  // Materials (and the UV view): the texture coordinates, and each picture as
+  // a texture (sRGB, mipmapped, repeating).
+  if (!mesh.uvs.empty() && mesh.uvs.size() == nv * 2) {
+    glx::GenBuffers(1, &out.uvVbo);
+    glx::BindBuffer(GL_ARRAY_BUFFER, out.uvVbo);
+    glx::BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.uvs.size() * sizeof(float)), mesh.uvs.data(),
+                    GL_STATIC_DRAW);
+    glx::EnableVertexAttribArray(4);
+    glx::VertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+  }
   glx::BindVertexArray(0);
+  // The UV layout: the coordinates as positions, its lines' indices.
+  if (out.uvVbo && !mesh.uvEdges.empty()) {
+    glx::GenVertexArrays(1, &out.uvVao);
+    glx::GenBuffers(1, &out.uvEbo);
+    glx::BindVertexArray(out.uvVao);
+    glx::BindBuffer(GL_ARRAY_BUFFER, out.uvVbo);
+    glx::EnableVertexAttribArray(0);
+    glx::VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glx::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, out.uvEbo);
+    glx::BufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.uvEdges.size() * sizeof(uint32_t)),
+                    mesh.uvEdges.data(), GL_STATIC_DRAW);
+    glx::BindVertexArray(0);
+  }
+  if (!mesh.materials.empty()) {
+    out.textures.assign(mesh.textures.size(), 0);
+    if (out.uvVbo) {
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+      for (size_t i = 0; i < mesh.textures.size(); ++i) {
+        const TextureImage* t = mesh.textures[i].get();
+        if (!t || t->width <= 0 || t->height <= 0) continue;
+        glGenTextures(1, &out.textures[i]);
+        glBindTexture(GL_TEXTURE_2D, out.textures[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, t->width, t->height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     t->rgba.data());
+        glx::GenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+      }
+      glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    out.materials.reserve(mesh.materials.size());
+    for (const Material& m : mesh.materials) {
+      GpuMesh::Material g;
+      g.color = m.color;
+      g.texture = m.texture >= 0 && m.texture < static_cast<int>(out.textures.size()) ? out.textures[m.texture] : 0;
+      g.alphaCutoff = m.alphaCutoff;
+      out.materials.push_back(g);
+    }
+  }
   out.parts = mesh.parts;
   out.min = mesh.min;
   out.max = mesh.max;
@@ -636,20 +796,47 @@ void turnBox(glm::vec3& mn, glm::vec3& mx, bool zToY) {
 }
 }  // namespace
 
-void turnMeshUp(GpuMesh& m, bool zToY) {
-  if (!m.valid() || m.vertexCount == 0 || !glx::MapBufferRange || !glx::UnmapBuffer) return;
-  glx::BindBuffer(GL_ARRAY_BUFFER, m.vbo);
-  const GLsizeiptr bytes = static_cast<GLsizeiptr>(m.vertexCount * 6 * sizeof(float));
-  auto* f = static_cast<float*>(glx::MapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_READ_BIT | GL_MAP_WRITE_BIT));
-  if (!f) {
-    glx::BindBuffer(GL_ARRAY_BUFFER, 0);
-    return;
-  }
-  for (size_t i = 0; i < m.vertexCount * 2; ++i, f += 3) {
+void turnMeshUp(RenderMesh& m, bool zToY) {
+  float* f = m.vertices.data();
+  for (size_t i = 0; i < m.vertices.size() / 3; ++i, f += 3) {
     const glm::vec3 v = quarterTurnX(glm::vec3(f[0], f[1], f[2]), zToY);
     f[0] = v.x, f[1] = v.y, f[2] = v.z;
   }
-  glx::UnmapBuffer(GL_ARRAY_BUFFER);
+  if (!m.empty()) turnBox(m.min, m.max, zToY);
+  for (auto& p : m.parts) turnBox(p.min, p.max, zToY);
+}
+
+void turnMeshUp(GpuMesh& m, bool zToY) {
+  if (!m.valid() || m.vertexCount == 0) return;
+  const size_t floats = m.vertexCount * 6;
+  const GLsizeiptr bytes = static_cast<GLsizeiptr>(floats * sizeof(float));
+  glx::BindBuffer(GL_ARRAY_BUFFER, m.vbo);
+  if (glx::GetBufferSubData) {
+    // Copied out and back: a mapping read on the CPU would move the buffer
+    // out of video memory, and a big model drew at a few frames a second
+    // until the driver brought it back (tens of seconds).
+    std::vector<float> v(floats);
+    glx::GetBufferSubData(GL_ARRAY_BUFFER, 0, bytes, v.data());
+    for (size_t i = 0; i < floats; i += 3) {
+      const glm::vec3 p = quarterTurnX(glm::vec3(v[i], v[i + 1], v[i + 2]), zToY);
+      v[i] = p.x, v[i + 1] = p.y, v[i + 2] = p.z;
+    }
+    glx::BufferData(GL_ARRAY_BUFFER, bytes, v.data(), GL_STATIC_DRAW);
+  } else if (glx::MapBufferRange && glx::UnmapBuffer) {
+    auto* f = static_cast<float*>(glx::MapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_READ_BIT | GL_MAP_WRITE_BIT));
+    if (!f) {
+      glx::BindBuffer(GL_ARRAY_BUFFER, 0);
+      return;
+    }
+    for (size_t i = 0; i < floats; i += 3, f += 3) {
+      const glm::vec3 p = quarterTurnX(glm::vec3(f[0], f[1], f[2]), zToY);
+      f[0] = p.x, f[1] = p.y, f[2] = p.z;
+    }
+    glx::UnmapBuffer(GL_ARRAY_BUFFER);
+  } else {
+    glx::BindBuffer(GL_ARRAY_BUFFER, 0);
+    return;
+  }
   glx::BindBuffer(GL_ARRAY_BUFFER, 0);
   turnBox(m.min, m.max, zToY);
   for (auto& p : m.parts) turnBox(p.min, p.max, zToY);
@@ -739,17 +926,25 @@ bool Renderer::init() {
   geom_ = program(kGeomVs, kGeomFs);
   ssao_ = program(kFullscreenVs, kSsaoFs);
   blur_ = program(kFullscreenVs, kBlurFs);
+  uvLine_ = program(kUvLineVs, kFlatFs);
+  uvPicture_ = program(kUvPictureVs, kUvPictureFs);
   glx::GenVertexArrays(1, &emptyVao_);
-  // Samplers: 1 the shadow map, 2 the occlusion, 3 its normals and depth.
+  // Samplers: 1 the shadow map, 2 the occlusion, 3 its depth.
   for (GLuint prog : {solid_, lit_, grid_}) {
     glx::UseProgram(prog);
     glx::Uniform1i(uloc(prog, "uShadow"), 1);
     glx::Uniform1i(uloc(prog, "uAO"), 2);
-    glx::Uniform1i(uloc(prog, "uAOGeom"), 3);
+    glx::Uniform1i(uloc(prog, "uAODepth"), 3);
+    const GLint matTex = uloc(prog, "uMatTex");
+    if (matTex >= 0) glx::Uniform1i(matTex, kMaterialUnit);
   }
+  glx::UseProgram(ssao_);
+  glx::Uniform1i(uloc(ssao_, "uDepth"), 0);
+  glx::Uniform1i(uloc(ssao_, "uNormal"), 1);
   glx::UseProgram(blur_);
   glx::Uniform1i(uloc(blur_, "uSrc"), 0);
-  glx::Uniform1i(uloc(blur_, "uGeom"), 1);
+  glx::Uniform1i(uloc(blur_, "uNormal"), 1);
+  glx::Uniform1i(uloc(blur_, "uDepth"), 2);
   glx::UseProgram(0);
   return solid_ && flat_ && grid_ && lit_ && geom_ && ssao_ && blur_;
 }
@@ -765,29 +960,70 @@ void Renderer::shutdown() {
   if (paletteTex_) glDeleteTextures(1, &paletteTex_);
   paletteTex_ = 0;
   paletteW_ = paletteH_ = 0;
-  for (GLuint* prog : {&solid_, &flat_, &grid_, &lit_, &geom_, &ssao_, &blur_}) {
+  for (GLuint* prog : {&solid_, &flat_, &grid_, &lit_, &geom_, &ssao_, &blur_, &uvLine_, &uvPicture_}) {
     if (*prog) glx::DeleteProgram(*prog);
     *prog = 0;
   }
+  if (uvGridVao_) glx::DeleteVertexArrays(1, &uvGridVao_);
+  if (uvGridVbo_) glx::DeleteBuffers(1, &uvGridVbo_);
+  uvGridVao_ = uvGridVbo_ = 0;
   if (emptyVao_) glx::DeleteVertexArrays(1, &emptyVao_);
   emptyVao_ = 0;
 }
 
-bool Renderer::ensurePass(Pass& t, int w, int h, GLenum format, bool depth) {
-  if (t.fbo && t.w == w && t.h == h) return true;
-  releasePass(t);
-  t.w = w, t.h = h;
+namespace {
+// A texture for an offscreen pass: an 8-bit one filtered, float ones not.
+GLuint passTexture(GLenum format, int w, int h) {
+  const bool oneChannel = format == GL_R8 || format == GL_R32F || format == GL_R16F;
   const bool r8 = format == GL_R8;
-  glGenTextures(1, &t.color);
-  glBindTexture(GL_TEXTURE_2D, t.color);
-  glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, r8 ? GL_RED : GL_RGBA, r8 ? GL_UNSIGNED_BYTE : GL_FLOAT, nullptr);
+  GLuint tex = 0;
+  glGenTextures(1, &tex);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, oneChannel ? GL_RED : GL_RGBA, r8 ? GL_UNSIGNED_BYTE : GL_FLOAT,
+               nullptr);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, r8 ? GL_LINEAR : GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, r8 ? GL_LINEAR : GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return tex;
+}
+
+// The view ray through a pixel, over its z, as uRayO + uv.x uRayX + uv.y
+// uRayY (CC_VIEW_POS): the inverse projection of the pixel's NDC point.
+// For a perspective or an orthographic projection that point's z doesn't
+// change across the screen, so the ratio is affine in uv.
+void rayCoefficients(const glm::mat4& proj, glm::vec2& o, glm::vec2& x, glm::vec2& y) {
+  const glm::mat4 inv = glm::inverse(proj);
+  auto ray = [&](float u, float v) {
+    const glm::vec4 p = inv * glm::vec4(u * 2.0f - 1.0f, v * 2.0f - 1.0f, 1.0f, 1.0f);
+    return glm::vec2(p.x, p.y) / p.z;
+  };
+  o = ray(0.0f, 0.0f);
+  x = ray(1.0f, 0.0f) - o;
+  y = ray(0.0f, 1.0f) - o;
+}
+
+void setRay(GLuint prog, const glm::vec2& o, const glm::vec2& x, const glm::vec2& y) {
+  glx::Uniform2fv(uloc(prog, "uRayO"), 1, glm::value_ptr(o));
+  glx::Uniform2fv(uloc(prog, "uRayX"), 1, glm::value_ptr(x));
+  glx::Uniform2fv(uloc(prog, "uRayY"), 1, glm::value_ptr(y));
+}
+}  // namespace
+
+bool Renderer::ensurePass(Pass& t, int w, int h, GLenum format, bool depth, GLenum format2) {
+  if (t.fbo && t.w == w && t.h == h) return true;
+  releasePass(t);
+  t.w = w, t.h = h;
+  t.color = passTexture(format, w, h);
   glx::GenFramebuffers(1, &t.fbo);
   glx::BindFramebuffer(GL_FRAMEBUFFER, t.fbo);
   glx::FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.color, 0);
+  if (format2) {
+    t.color2 = passTexture(format2, w, h);
+    glx::FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t.color2, 0);
+    const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glx::DrawBuffers(2, both);
+  }
   if (depth) {
     glx::GenRenderbuffers(1, &t.depth);
     glx::BindRenderbuffer(GL_RENDERBUFFER, t.depth);
@@ -802,12 +1038,14 @@ bool Renderer::ensurePass(Pass& t, int w, int h, GLenum format, bool depth) {
 void Renderer::releasePass(Pass& t) {
   if (t.fbo) glx::DeleteFramebuffers(1, &t.fbo);
   if (t.color) glDeleteTextures(1, &t.color);
+  if (t.color2) glDeleteTextures(1, &t.color2);
   if (t.depth) glx::DeleteRenderbuffers(1, &t.depth);
   t = Pass();
 }
 
 void Renderer::drawAo(const GpuMesh& m, const ViewParams& p, int w, int h) {
-  if (!ensurePass(aoGeom_, w, h, GL_RGBA32F, true) || !ensurePass(aoRaw_, w, h, GL_R8, false) ||
+  // Normals in half floats (unit vectors: plenty), the depth in full ones.
+  if (!ensurePass(aoGeom_, w, h, GL_RGBA16F, true, GL_R32F) || !ensurePass(aoRaw_, w, h, GL_R8, false) ||
       !ensurePass(aoBlur_, w, h, GL_R8, false)) {
     return;
   }
@@ -826,25 +1064,31 @@ void Renderer::drawAo(const GpuMesh& m, const ViewParams& p, int w, int h) {
   glx::BindFramebuffer(GL_FRAMEBUFFER, aoRaw_.fbo);
   glx::UseProgram(ssao_);
   glx::UniformMatrix4fv(uloc(ssao_, "uProj"), 1, GL_FALSE, glm::value_ptr(p.proj));
-  const glm::mat4 invProj = glm::inverse(p.proj);
-  glx::UniformMatrix4fv(uloc(ssao_, "uInvProj"), 1, GL_FALSE, glm::value_ptr(invProj));
+  glm::vec2 rayO, rayX, rayY;
+  rayCoefficients(p.proj, rayO, rayX, rayY);
+  setRay(ssao_, rayO, rayX, rayY);
   // An eighth of the model: creases, contacts and holes, not the whole shape.
   glx::Uniform1f(uloc(ssao_, "uRadius"), std::max(m.radius() * 0.12f, 1e-6f));
   glx::ActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, aoGeom_.color2);
+  glx::ActiveTexture(GL_TEXTURE1);
   glBindTexture(GL_TEXTURE_2D, aoGeom_.color);
   glDrawArrays(GL_TRIANGLES, 0, 3);
 
   glx::BindFramebuffer(GL_FRAMEBUFFER, aoBlur_.fbo);
   glx::UseProgram(blur_);
   glx::UniformMatrix4fv(uloc(blur_, "uProj"), 1, GL_FALSE, glm::value_ptr(p.proj));
-  glx::UniformMatrix4fv(uloc(blur_, "uInvProj"), 1, GL_FALSE, glm::value_ptr(invProj));
-  glBindTexture(GL_TEXTURE_2D, aoRaw_.color);
-  glx::ActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, aoGeom_.color);
-  glDrawArrays(GL_TRIANGLES, 0, 3);
-  glBindTexture(GL_TEXTURE_2D, 0);
+  setRay(blur_, rayO, rayX, rayY);
+  // Unit 1 still holds the normals.
+  glx::ActiveTexture(GL_TEXTURE2);
+  glBindTexture(GL_TEXTURE_2D, aoGeom_.color2);
   glx::ActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, 0);
+  glBindTexture(GL_TEXTURE_2D, aoRaw_.color);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  for (GLenum unit : {GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0}) {
+    glx::ActiveTexture(unit);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
 }
 
 void Renderer::updateShadowMap(const GpuMesh& m, const ViewParams& p) {
@@ -938,6 +1182,107 @@ bool Renderer::uploadPalette(const GpuMesh& m, const ViewParams& p) {
   return true;
 }
 
+void Renderer::drawUv(const GpuMesh& m, const UvViewParams& p) {
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+  glClearColor(0.035f, 0.035f, 0.035f, 1.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  if (!uvLine_) return;
+  const float sx = 2.0f * p.scale / std::max(p.width, 1), sy = 2.0f * p.scale / std::max(p.height, 1);
+  const float xf[4] = {sx, sy, -p.center.x * sx, -p.center.y * sy};
+  glEnable(GL_BLEND);
+  glx::BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+  // The grid: what's in view, in UV space as stored (V down). A quad for the
+  // 0..1 square first, then lines: halves, quarters... as many as fit apart,
+  // the tiles' borders stronger.
+  const float halfW = p.width * 0.5f / p.scale, halfH = p.height * 0.5f / p.scale;
+  const float u0 = p.center.x - halfW, u1 = p.center.x + halfW;
+  const float v0 = p.center.y - halfH, v1 = p.center.y + halfH;  // (V up)
+  float step = 1.0f;
+  while (step * 0.5f * p.scale >= 18.0f && step > 1.0f / 4096.0f) step *= 0.5f;
+  std::vector<float> pts = {0, 1, 1, 1, 0, 0, 1, 0};  // the square (a strip: V up 0,0 1,0 0,1 1,1)
+  std::vector<float> minor, major;
+  auto lines = [&](float step, std::vector<float>& out, size_t limit) {
+    for (float u = std::floor(u0 / step) * step; u <= u1 && out.size() < limit; u += step) {
+      out.insert(out.end(), {u, 1.0f - v0, u, 1.0f - v1});
+    }
+    for (float v = std::floor(v0 / step) * step; v <= v1 && out.size() < limit * 2; v += step) {
+      out.insert(out.end(), {u0, 1.0f - v, u1, 1.0f - v});
+    }
+  };
+  if (step < 1.0f) lines(step, minor, 4000);
+  lines(1.0f, major, 400);
+  const size_t minorAt = pts.size() / 2, majorAt = minorAt + minor.size() / 2;
+  pts.insert(pts.end(), minor.begin(), minor.end());
+  pts.insert(pts.end(), major.begin(), major.end());
+  if (!uvGridVao_) {
+    glx::GenVertexArrays(1, &uvGridVao_);
+    glx::GenBuffers(1, &uvGridVbo_);
+    glx::BindVertexArray(uvGridVao_);
+    glx::BindBuffer(GL_ARRAY_BUFFER, uvGridVbo_);
+    glx::EnableVertexAttribArray(0);
+    glx::VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+  }
+  glx::BindVertexArray(uvGridVao_);
+  glx::BindBuffer(GL_ARRAY_BUFFER, uvGridVbo_);
+  glx::BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(pts.size() * sizeof(float)), pts.data(), GL_STREAM_DRAW);
+  glx::UseProgram(uvLine_);
+  glx::Uniform4fv(uloc(uvLine_, "uXf"), 1, xf);
+  const GLint color = uloc(uvLine_, "uColor");
+  auto setColor = [&](float r, float g, float b, float a) {
+    const float c[4] = {r, g, b, a};
+    glx::Uniform4fv(color, 1, c);
+  };
+  setColor(0.075f, 0.075f, 0.075f, 1.0f);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  if (!minor.empty()) {
+    setColor(1.0f, 1.0f, 1.0f, 0.05f);
+    glDrawArrays(GL_LINES, static_cast<GLint>(minorAt), static_cast<GLsizei>(minor.size() / 2));
+  }
+  setColor(1.0f, 1.0f, 1.0f, 0.13f);
+  glDrawArrays(GL_LINES, static_cast<GLint>(majorAt), static_cast<GLsizei>(major.size() / 2));
+
+  // The picture over the square.
+  if (p.texture && uvPicture_) {
+    glx::UseProgram(uvPicture_);
+    glx::Uniform4fv(uloc(uvPicture_, "uXf"), 1, xf);
+    glx::Uniform1i(uloc(uvPicture_, "uTex"), 0);
+    glx::Uniform1f(uloc(uvPicture_, "uFade"), 0.85f);
+    glx::ActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, p.texture);
+    glx::BindVertexArray(emptyVao_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
+
+  // The wireframe, part by part: one lit up, or only one.
+  if (m.hasUvLayout()) {
+    glx::UseProgram(uvLine_);
+    glx::Uniform4fv(uloc(uvLine_, "uXf"), 1, xf);
+    glx::BindVertexArray(m.uvVao);
+    auto drawPart = [&](const RenderMesh::Part& part) {
+      if (part.uvEdgeCount == 0) return;
+      glDrawElements(GL_LINES, static_cast<GLsizei>(part.uvEdgeCount), GL_UNSIGNED_INT,
+                     reinterpret_cast<const void*>(static_cast<uintptr_t>(part.firstUvEdge) * sizeof(uint32_t)));
+    };
+    const int n = static_cast<int>(m.parts.size());
+    const int lit = p.soloPart >= 0 ? -1 : p.highlightPart;
+    setColor(0.86f, 0.86f, 0.86f, lit >= 0 ? 0.22f : (p.texture ? 0.75f : 0.6f));
+    for (int i = 0; i < n; ++i) {
+      if ((p.soloPart >= 0 && i != p.soloPart) || i == lit) continue;
+      drawPart(m.parts[i]);
+    }
+    if (lit >= 0 && lit < n) {
+      setColor(1.0f, 0.62f, 0.22f, 0.95f);
+      drawPart(m.parts[lit]);
+    }
+  }
+  glx::BindVertexArray(0);
+  glx::UseProgram(0);
+  glDisable(GL_BLEND);
+}
+
 void Renderer::draw(const GpuMesh& m, const ViewParams& p) {
   gSkinOn = uploadPalette(m, p);
   const bool render = p.shading == Shading::Render && m.valid();
@@ -953,11 +1298,11 @@ void Renderer::draw(const GpuMesh& m, const ViewParams& p) {
     glViewport(vp[0], vp[1], vp[2], vp[3]);
   }
   auto bindAo = [&](GLuint prog) {
-    glx::Uniform1i(uloc(prog, "uAOOn"), aoOn && aoBlur_.color && aoGeom_.color ? 1 : 0);
+    glx::Uniform1i(uloc(prog, "uAOOn"), aoOn && aoBlur_.color && aoGeom_.color2 ? 1 : 0);
     glx::ActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, aoOn ? aoBlur_.color : 0);
     glx::ActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, aoOn ? aoGeom_.color : 0);
+    glBindTexture(GL_TEXTURE_2D, aoOn ? aoGeom_.color2 : 0);
     glx::ActiveTexture(GL_TEXTURE0);
   };
   glClearColor(p.background.r, p.background.g, p.background.b, p.clearAlpha ? 0.0f : 1.0f);
@@ -982,7 +1327,7 @@ void Renderer::draw(const GpuMesh& m, const ViewParams& p) {
       glx::ActiveTexture(GL_TEXTURE1);
       glBindTexture(GL_TEXTURE_2D, shadowTex_);
       glx::ActiveTexture(GL_TEXTURE0);
-      drawParts(m, GL_TRIANGLES, p.soloPart, uloc(lit_, "uTint"), p.highlightPart);
+      drawParts(m, GL_TRIANGLES, p.soloPart, uloc(lit_, "uTint"), p.highlightPart, p.materials ? lit_ : 0);
     } else if (solid) {
       glx::UseProgram(solid_);
       setMatrices(solid_, p.view, p.proj);
@@ -996,7 +1341,8 @@ void Renderer::draw(const GpuMesh& m, const ViewParams& p) {
       glx::ActiveTexture(GL_TEXTURE0);
       glEnable(GL_POLYGON_OFFSET_FILL);
       glPolygonOffset(1.0f, 1.0f);
-      drawParts(m, GL_TRIANGLES, p.soloPart, glx::GetUniformLocation(solid_, "uTint"), p.highlightPart);
+      drawParts(m, GL_TRIANGLES, p.soloPart, glx::GetUniformLocation(solid_, "uTint"), p.highlightPart,
+                p.materials ? solid_ : 0);
       glDisable(GL_POLYGON_OFFSET_FILL);
     } else {
       // Hidden lines / points: the surface into depth only.
@@ -1047,7 +1393,7 @@ void Renderer::draw(const GpuMesh& m, const ViewParams& p) {
   glx::UseProgram(0);
   gSkinOn = false;
   for (GLenum unit : {GLenum(GL_TEXTURE1), GLenum(GL_TEXTURE2), GLenum(GL_TEXTURE3), GLenum(GL_TEXTURE0 + kPaletteUnit),
-                      GLenum(GL_TEXTURE0 + kMatcapUnit)}) {
+                      GLenum(GL_TEXTURE0 + kMatcapUnit), GLenum(GL_TEXTURE0 + kMaterialUnit)}) {
     glx::ActiveTexture(unit);
     glBindTexture(GL_TEXTURE_2D, 0);
   }
@@ -1081,6 +1427,22 @@ bool Renderer::thumbnail(const GpuMesh& m, int size, std::vector<uint8_t>& rgba,
   p.background = glm::vec3(0.0f);
   p.clearAlpha = true;
   p.matcap = matcap;
+  GLint prevViewport[4];
+  glGetIntegerv(GL_VIEWPORT, prevViewport);
+  thumbTarget_.bind();
+  draw(m, p);
+  thumbTarget_.resolve();
+  thumbTarget_.read(rgba);
+  glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+  return true;
+}
+
+bool Renderer::snapshot(const GpuMesh& m, const ViewParams& view, int size, std::vector<uint8_t>& rgba) {
+  if (!m.valid() || !thumbTarget_.resize(size, size, 8)) return false;
+  ViewParams p = view;
+  p.grid = false;
+  p.background = glm::vec3(0.0f);
+  p.clearAlpha = true;
   GLint prevViewport[4];
   glGetIntegerv(GL_VIEWPORT, prevViewport);
   thumbTarget_.bind();

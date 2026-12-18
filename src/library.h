@@ -47,10 +47,14 @@ struct Collection {
 };
 
 // A set: models that go together (a set of bolts). A model can be in several
-// sets; a set can be put into collections, where it shows as one item.
+// sets; a set stands on its own or is put into collections, where it shows
+// as one item.
 struct ModelSet {
   int64_t id = 0;
   std::string name;
+  // Its models are the parts of one model (Break into Set): the view shows
+  // them where they are in their files, put together, not side by side.
+  bool inPlace = false;
 };
 
 struct FileEntry {
@@ -130,6 +134,7 @@ class Library {
   const ModelSet* findSet(int64_t id) const;
   int64_t createSet(const std::string& name);
   void renameSet(int64_t id, const std::string& name);
+  void setSetInPlace(int64_t id, bool inPlace);
   void deleteSet(int64_t id);  // the set only: its models stay in the library
   void addToSet(int64_t setId, const std::vector<int64_t>& assetIds);
   void removeFromSet(int64_t setId, const std::vector<int64_t>& assetIds);
@@ -145,18 +150,14 @@ class Library {
   };
   // Its models that aren't in the library now.
   std::vector<SetItem> setItemsGone(int64_t setId) const;
-  // Sets inside collections. A set always lives in at least one: taking it
-  // out of its last one is refused (false), and deleting a collection
-  // deletes the sets that were only in it (their models stay).
+  // Sets inside collections. A set can be in any number of them, none
+  // included (it stands on its own then); deleting a collection keeps its
+  // sets. removeSetFromCollection: false when it wasn't in it.
   void addSetToCollection(int64_t collectionId, int64_t setId);
   bool removeSetFromCollection(int64_t collectionId, int64_t setId);
   bool setInCollection(int64_t collectionId, int64_t setId) const;
   std::vector<int64_t> setsInCollection(int64_t collectionId) const;  // by name
   int collectionCountOfSet(int64_t setId) const;
-  std::vector<int64_t> setsOnlyIn(int64_t collectionId) const;  // gone with it when it's deleted
-  // Sets in no collection (from before the rule) put into one named `name`
-  // (made when there's none of that name). How many moved.
-  int adoptLooseSets(const std::string& name);
 
   std::string setting(const std::string& key, const std::string& fallback = "") const;
   void setSetting(const std::string& key, const std::string& value);

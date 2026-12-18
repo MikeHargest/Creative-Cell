@@ -228,13 +228,8 @@ void App::drawTabBar(ImVec2 pos, ImVec2 size) {
     ImGui::PopID();
     x += width + px(2);
   };
-  // Settings: the icon alone, then a separator before the Library and the files.
+  // Settings: the icon alone, then the Library and the files.
   tab(kSettingsTab, "", Icon::Gear, px(40), "Settings  (Ctrl+,)");
-  {
-    const float sx = std::floor(x + px(4)) + 0.5f;
-    dl->AddLine(ImVec2(sx, pos.y + px(11)), ImVec2(sx, pos.y + h - px(9)), col::tabLine, 1.0f);
-    x += px(10);
-  }
   // Split (the library toolbar's preview button), Library and Preview are
   // one tab of two halves, as Chrome's split tabs.
   const float halfW = px(112);
@@ -334,8 +329,13 @@ void App::viewerModeFrame(float top) {
   if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
     if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_PageDown)) stepSibling(1);
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_PageUp)) stepSibling(-1);
-    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) frameViewer();
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+      if (viewer_.uvOpen && viewer_.setId == 0) viewer_.uvScale = 0.0f;  // (the UVs: the whole square)
+      else frameViewer();
+    }
     if (ImGui::IsKeyPressed(ImGuiKey_G, false)) viewer_.grid = !viewer_.grid, uiStateDirtyAt_ = ImGui::GetTime();
+    if (ImGui::IsKeyPressed(ImGuiKey_M, false)) viewer_.materials = !viewer_.materials, uiStateDirtyAt_ = ImGui::GetTime();
+    if (ImGui::IsKeyPressed(ImGuiKey_U, false) && !io.KeyCtrl) setUvOpen(!viewer_.uvOpen);
     const ImGuiKey shadeKeys[3] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3};
     const Shading shadeModes[3] = {Shading::Solid, Shading::SolidWire, Shading::Render};
     for (int i = 0; i < 3; ++i) {
@@ -407,6 +407,16 @@ void App::drawViewerModeBar(ImVec2 pos, ImVec2 size) {
     dl->AddRect(p, ImVec2(p.x + w, p.y + px(30)), col::line, px(5));
     drawIcon(dl, Icon::Check, ImVec2(p.x + px(18), cy), px(12), col::text2);
     dl->AddText(fonts.sans, textSize(), ImVec2(p.x + px(30), cy - textSize() * 0.5f), col::text2, label);
+    // Its library thumbnail from this view.
+    const int64_t id = inLib->id;
+    const bool can = canThumbFromView(id);
+    if (action("Thumbnail from View", Icon::Frame, false) && can) thumbnailFromView(id);
+    if (ImGui::IsItemHovered() && can) thumbFrameHint_ = true;
+    if (customThumbs_.count(id)) {
+      rx -= b + px(8);
+      ImGui::SetCursorScreenPos(ImVec2(rx, cy - b * 0.5f));
+      if (iconButton("##thumbReset", Icon::Refresh, b, false, "Back to the automatic thumbnail")) resetThumbnail(id);
+    }
   } else if (action("Add to Library", Icon::Plus, true)) {
     FileEntry e;
     if (statFile(viewer_.path, e)) {

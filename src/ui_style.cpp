@@ -81,7 +81,7 @@ void applyStyle() {
   st.ItemSpacing = ImVec2(px(8), px(6));
   st.ItemInnerSpacing = ImVec2(px(6), px(4));
   st.IndentSpacing = px(14);
-  st.ScrollbarSize = px(10);
+  st.ScrollbarSize = px(13);
   st.GrabMinSize = px(10);
   st.SelectableTextAlign = ImVec2(0.0f, 0.5f);
 
@@ -482,6 +482,36 @@ bool chip(const char* label, bool on, float height) {
   }
   dl->AddText(f, fs, ImVec2(pos.x + px(8), pos.y + (h - ts.y) * 0.5f), on ? col::text : hov ? col::text : col::text2,
               label, ImGui::FindRenderedTextEnd(label));
+  return clicked;
+}
+
+float checkChipWidth(const char* label) {
+  const ImVec2 ts = fonts.sans->CalcTextSizeA(smallSize(), FLT_MAX, 0.0f, label, ImGui::FindRenderedTextEnd(label));
+  return ts.x + px(12) + px(6) + px(16);
+}
+
+bool checkChip(const char* label, bool on, float height) {
+  ImFont* f = fonts.sans;
+  const float fs = smallSize();
+  const ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, label, ImGui::FindRenderedTextEnd(label));
+  const float h = height > 0.0f ? height : px(24);
+  const float box = px(12);
+  const ImVec2 size(checkChipWidth(label), h);
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::InvisibleButton(label, size);
+  const bool hov = ImGui::IsItemHovered();
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  if (hov) dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), col::bg3, px(5));
+  const ImVec2 b0(pos.x + px(8), pos.y + (h - box) * 0.5f);
+  const ImVec2 b1(b0.x + box, b0.y + box);
+  if (on) {
+    dl->AddRectFilled(b0, b1, col::text, px(3));
+    drawIcon(dl, Icon::Check, ImVec2((b0.x + b1.x) * 0.5f, (b0.y + b1.y) * 0.5f), box * 0.85f, col::bg1);
+  } else {
+    dl->AddRect(b0, b1, hov ? col::text : col::text3, px(3), px(1.2f));
+  }
+  dl->AddText(f, fs, ImVec2(b1.x + px(6), pos.y + (h - ts.y) * 0.5f), on || hov ? col::text : col::text2, label,
+              ImGui::FindRenderedTextEnd(label));
   return clicked;
 }
 
